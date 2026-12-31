@@ -4,13 +4,14 @@ path_traversal / hardcoded_secret / deserialization 三个确定性 PoC 模板�
 没有确认输出分支——跑了也白跑（永远无证据 → not_reproducible）。本测试锁定：
 
 1. 有 sink 场景：提取模板 heredoc 的 PoC 源码真实执行（/workspace/src 替换为
-   tmp 目录），输出含对应确认标记（path_traversal 演示成功 →
-   VULNERABILITY_CONFIRMED(STATIC)；secret/deserialization → VULNERABILITY_STATIC_ONLY）；
+   tmp 目录），vfix4 目标感知模板仅在真实副作用发生时输出非 STATIC
+   VULNERABILITY_CONFIRMED:；hardcoded_secret 仍为 VULNERABILITY_STATIC_ONLY；
 2. 无 sink 场景：输出不含任何 VULNERABILITY_ 确认标记（not_reproducible 路径保持）；
 3. 标记被既有识别逻辑消费：static_evidence=True、非动态铁证、非 infra 错误，
    compute 链路终态 static_confirmed。
 """
 import os
+import re
 import subprocess
 import sys
 from unittest.mock import MagicMock
@@ -57,7 +58,7 @@ def _run_poc(tmp_path, vuln_type: str, file_name: str, source_text: str):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(source_text)
 
-    script = script.replace("/workspace/src/", str(src_dir) + "/")
+    script = script.replace("/workspace/src/", src_dir.as_posix() + "/")
     poc_path = tmp_path / f"poc_{vuln_type}.py"
     poc_path.write_text(script)
     return subprocess.run(
@@ -70,24 +71,26 @@ def _run_poc(tmp_path, vuln_type: str, file_name: str, source_text: str):
 
 # ============ ① 有 sink → 输出含对应确认标记 ============
 
-def test_path_traversal_sink_with_demo_emits_confirmed_static(tmp_path):
-    """path_traversal：源码含 open(+os.path.join 路径拼接 sink，os.path 逃逸演示成功
-    → VULNERABILITY_CONFIRMED(STATIC)。"""
+def test_path_traversal_sink_with_demo_emits_dynamic_confirmation(tmp_path):
+    """vfix4 path_traversal：源码含 open(+os.path.join sink，真实读取 base 外哨兵
+    → 非 STATIC VULNERABILITY_CONFIRMED:。"""
     source = (
         "import os\n"
         "\n"
-        "def read_user_file(base_dir, user_filename):\n"
+        "def read_user_file(base_dir):\n"
+        "    user_filename = request.args.get(\"filename\")\n"
         "    path = os.path.join(base_dir, user_filename)\n"
         "    with open(path) as f:\n"
         "        return f.read()\n"
     )
     proc = _run_poc(tmp_path, "path_traversal", "app/vuln_pt.py", source)
     assert proc.returncode == 0, f"PoC 应正常退出: {proc.stderr}"
-    assert "VULNERABILITY_CONFIRMED(STATIC)" in proc.stdout, (
-        f"路径拼接 sink + 逃逸演示应输出 CONFIRMED(STATIC):\n{proc.stdout}"
+    assert "VULNERABILITY_CONFIRMED:" in proc.stdout, (
+        f"路径拼接 sink + 真实读取 base 外哨兵应输出动态确认:\n{proc.stdout}"
     )
-    # 禁止裸确认标记（反伪造规则：模板演示性确认一律 (STATIC) 变体）
-    assert "VULNERABILITY_CONFIRMED:" not in proc.stdout
+    assert re.search(r"TRAVERSAL_POC_[0-9a-f]{32}", proc.stdout), proc.stdout
+    assert "TRAVERSAL_POC_OK" not in proc.stdout
+    assert "VULNERABILITY_CONFIRMED(STATIC)" not in proc.stdout
 
 
 def test_hardcoded_secret_match_emits_static_only(tmp_path):
@@ -102,21 +105,24 @@ def test_hardcoded_secret_match_emits_static_only(tmp_path):
     assert "VULNERABILITY_CONFIRMED" not in proc.stdout
 
 
-def test_deserialization_sink_with_demo_emits_static_only(tmp_path):
-    """deserialization：源码含 pickle.load 危险 sink 且可达输入构造演示成功
-    → VULNERABILITY_STATIC_ONLY。"""
+def test_deserialization_sink_with_demo_emits_dynamic_confirmation(tmp_path):
+    """vfix4 deserialization：源码含 pickle.load 危险 sink 且真实反序列化触发副作用
+    → 非 STATIC VULNERABILITY_CONFIRMED:。"""
     source = (
         "import pickle\n"
         "\n"
-        "def load_user_data(blob):\n"
+        "def load_user_data():\n"
+        "    blob = request.data\n"
         "    return pickle.loads(blob)\n"
     )
     proc = _run_poc(tmp_path, "deserialization", "app/vuln_ds.py", source)
     assert proc.returncode == 0, f"PoC 应正常退出: {proc.stderr}"
-    assert "VULNERABILITY_STATIC_ONLY" in proc.stdout, (
-        f"危险反序列化 sink + 演示应输出 STATIC_ONLY:\n{proc.stdout}"
+    assert "VULNERABILITY_CONFIRMED:" in proc.stdout, (
+        f"危险反序列化 sink + 真实副作用应输出动态确认:\n{proc.stdout}"
     )
-    assert "VULNERABILITY_CONFIRMED" not in proc.stdout
+    assert re.search(r"DESER_POC_[0-9a-f]{32}", proc.stdout), proc.stdout
+    assert "DESER_POC_OK" not in proc.stdout
+    assert "VULNERABILITY_CONFIRMED(STATIC)" not in proc.stdout
 
 
 # ============ ② 无 sink → 无确认标记（not_reproducible 路径不回归） ============
@@ -190,11 +196,12 @@ def test_static_markers_recognized_and_derive_static_confirmed():
         assert normalized["verification_status"] == "static_confirmed", (
             f"静态确认标记应推导 static_confirmed: {marker} -> {normalized.get('verification_status')}"
         )
-        assert normalized["is_verified"] is True
+        assert normalized["is_verified"] is False
 
 
-def test_no_sink_observation_keeps_not_reproducible():
-    """无 sink（NO_SINK 文本、无确认标记）→ 不打 static_evidence，终态 not_reproducible。"""
+def test_no_sink_observation_is_static_candidate():
+    """P0：NO_SINK（无确认标记）→ 静态候选 static_confirmed（is_verified=False），
+    不得落 not_reproducible（非目标因果攻击执行）。"""
     agent = _record_agent()
     obs = (
         "沙箱执行结果\n退出码: 0\n标准输出:\n```\n"
@@ -209,6 +216,7 @@ def test_no_sink_observation_keeps_not_reproducible():
     )
     attempt = agent._sandbox_attempts[-1]
     assert attempt["static_evidence"] is False
+    assert attempt["evidence_level"] == "static_candidate"
     assert agent._attempt_has_vuln_evidence(attempt) is False
     finding = {
         "title": "demo finding",
@@ -219,17 +227,22 @@ def test_no_sink_observation_keeps_not_reproducible():
     }
     agent._attach_runtime_sandbox_attempts(finding)
     normalized = agent._normalize_verification_outcome(finding)
-    assert normalized["verification_status"] == "not_reproducible"
+    assert normalized["verification_status"] == "static_confirmed"
     assert normalized["is_verified"] is False
+    assert normalized["evidence_level"] == "static_candidate"
 
 
-def test_new_templates_never_emit_bare_confirmation_marker():
-    """三模板的确认标记只能是 (STATIC)/STATIC_ONLY 变体，禁止裸 VULNERABILITY_CONFIRMED:。"""
+def test_upgraded_templates_emit_dynamic_marker_and_secret_stays_static():
+    """vfix4：path_traversal/deserialization 仅真实副作用输出动态确认；
+    hardcoded_secret 仍为 STATIC_ONLY，永不输出动态确认标记。"""
     agent = _agent()
-    for vuln_type in ("path_traversal", "hardcoded_secret", "deserialization"):
+    for vuln_type in ("path_traversal", "deserialization"):
         cmd = agent._gen_sandbox_command(vuln_type, "app/vuln.py", 10, "t", 0)
         assert cmd is not None
         script = cmd["input"]["command"]
-        assert "VULNERABILITY_CONFIRMED:" not in script, (
-            f"{vuln_type} 模板不得输出裸确认标记（反伪造规则）"
-        )
+        assert "VULNERABILITY_CONFIRMED:" in script, f"{vuln_type} 须保留真实动态确认输出"
+        assert "VULNERABILITY_CONFIRMED(STATIC)" not in script, f"{vuln_type} 不得输出静态演示确认"
+    secret = agent._gen_sandbox_command("hardcoded_secret", "app/vuln.py", 10, "t", 0)
+    assert secret is not None
+    assert "VULNERABILITY_STATIC_ONLY" in secret["input"]["command"]
+    assert "VULNERABILITY_CONFIRMED:" not in secret["input"]["command"]

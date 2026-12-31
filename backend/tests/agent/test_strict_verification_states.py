@@ -28,7 +28,14 @@ def test_confirmed_with_sandbox_evidence_stays_confirmed():
                 "success": True,
                 "exit_code": 0,
                 "target_ref": "openhands/app_server/file_store/local.py:21",
-                "evidence_summary": "VULNERABILITY_CONFIRMED: path traversal proof",
+                "expected_nonce": "7b5b444eb97ea67479989964a14471b0",
+                "proof_token": "SQL_POC_7b5b444eb97ea67479989964a14471b0",
+                "template_kind": "target_causal",
+                "nonce_provenance": "server_registered",
+                "evidence_summary": (
+                    "VULNERABILITY_CONFIRMED: path traversal proof; "
+                    "proof_token=SQL_POC_7b5b444eb97ea67479989964a14471b0"
+                ),
             }
         ],
     }
@@ -90,7 +97,14 @@ def test_confirmed_uses_runtime_sandbox_attempts_when_llm_omits_them():
             "exit_code": 0,
             "command": "python3 poc.py",
             "target_ref": "openhands/app_server/file_store/local.py:21",
-            "evidence_summary": "VULNERABILITY_CONFIRMED: Path Traversal dynamically verified in sandbox",
+            "expected_nonce": "6a389fddb723269bbbdb32889427c08e",
+            "proof_token": "SQL_POC_6a389fddb723269bbbdb32889427c08e",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
+            "evidence_summary": (
+                "VULNERABILITY_CONFIRMED: Path Traversal dynamically verified in sandbox; "
+                "proof_token=SQL_POC_6a389fddb723269bbbdb32889427c08e"
+            ),
         }
     ]
 
@@ -216,7 +230,14 @@ def test_runtime_matching_attempt_is_merged_when_llm_supplies_invalid_attempts()
             "success": True,
             "exit_code": 0,
             "target_ref": "openhands/app_server/file_store/local.py:21",
-            "evidence_summary": "VULNERABILITY_CONFIRMED: runtime sandbox proof",
+            "expected_nonce": "9b96ece0d04cf2c925fe9cb72d066444",
+            "proof_token": "SQL_POC_9b96ece0d04cf2c925fe9cb72d066444",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
+            "evidence_summary": (
+                "VULNERABILITY_CONFIRMED: runtime sandbox proof; "
+                "proof_token=SQL_POC_9b96ece0d04cf2c925fe9cb72d066444"
+            ),
         }
     ]
     finding = {
@@ -321,7 +342,14 @@ def test_attempt_with_line_matches_finding_without_line():
         "success": True,
         "exit_code": 0,
         "target_ref": "openhands/server/app.py:80",
-        "evidence_summary": "VULNERABILITY_CONFIRMED: sandbox dynamically verified",
+        "expected_nonce": "32b8f8045d3963aba581dc31b025b97f",
+        "proof_token": "SQL_POC_32b8f8045d3963aba581dc31b025b97f",
+        "template_kind": "target_causal",
+        "nonce_provenance": "server_registered",
+        "evidence_summary": (
+            "VULNERABILITY_CONFIRMED: sandbox dynamically verified; "
+            "proof_token=SQL_POC_32b8f8045d3963aba581dc31b025b97f"
+        ),
     }
     finding = {"file_path": "openhands/server/app.py"}
 
@@ -339,3 +367,11 @@ def test_file_suffix_match_requires_path_segment_boundary():
     finding = {"file_path": "app.py", "line_start": 80}
 
     assert agent._sandbox_attempt_matches_finding(attempt, finding) is False
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("7b5b444eb97ea67479989964a14471b0", "SQL_POC_7b5b444eb97ea67479989964a14471b0", "target_causal")
+_reg_server_nonce("6a389fddb723269bbbdb32889427c08e", "SQL_POC_6a389fddb723269bbbdb32889427c08e", "target_causal")
+_reg_server_nonce("9b96ece0d04cf2c925fe9cb72d066444", "SQL_POC_9b96ece0d04cf2c925fe9cb72d066444", "target_causal")
+_reg_server_nonce("32b8f8045d3963aba581dc31b025b97f", "SQL_POC_32b8f8045d3963aba581dc31b025b97f", "target_causal")

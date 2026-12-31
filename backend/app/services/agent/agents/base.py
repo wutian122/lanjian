@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import uuid
+from bisect import bisect_left, bisect_right
 
 from ..core.state import AgentState, AgentStatus
 from ..core.registry import agent_registry
@@ -1881,6 +1882,15 @@ class BaseAgent(ABC):
                 "[系统提示：思考过程耗尽输出预算导致行动丢失。"
                 "请大幅精简思考，尽快给出 Action。]"
             )
+        if kind == "degenerate":
+            action_guide = "直接输出一个 Thought+一个 Action: 与 Action Input:"
+            if tool_hint:
+                action_guide += f"（{tool_hint}）"
+            return (
+                "[系统提示：上一轮输出被重复检测丢弃（F2）。"
+                "下一轮禁止同轮并行多个 Action/工具调用，"
+                f"每次只输出一个动作块，且不要重复相同内容，{action_guide}。]"
+            )
         return ""
 
     # ============ P9（2026-10-08）：无标签 JSON 提取 + 格式 nudge ============
@@ -2085,11 +2095,11 @@ class BaseAgent(ABC):
 
     # R-C1（2026-09-26）：truncated 空响应连续止损。生产实证（任务 c0c6182f）
     # Qwen3.8-27B 思考流吃光 max_tokens 属系统性工况——重试大概率同样截断，
-    # 全局累计上限会空转兜底前每轮（约 100 秒 / 4k-10k tokens）。
-    # 连续 truncated 即止损，非空轮重置计数（模型恢复即重新计数）。
-    # 阈值演进：R-C1 定 3 → P5-1 上调 5（空响应救援序列退避重试后，
-    # 过载窗口值得多等两轮，详见 312fbba 止损阈值契约测试）。
+    # 既有累计 5 次上限会空转 5 轮（每轮约 100 秒 / 4k-10k tokens）才兜底。
+    # 连续 3 轮 truncated 即止损，非空轮重置计数（模型恢复即重新计数）。
     TRUNCATED_EMPTY_STOP_LIMIT = 5
+    # vfix3: F2 结构性误报丢弃重试上限（与上游空响应计数分离）
+    DEGENERATE_RETRY_LIMIT = 8
 
     # L2（2026-09-26）：生成崩坏萌芽检测阈值。模型采样崩坏（字符墙/循环）
     # 概率性发生（梯度实验实证蓝鉴侧输入无法消除），萌芽即掐断本轮静默重试，
@@ -2101,11 +2111,15 @@ class BaseAgent(ABC):
     # 旧值 1024 是从未接线的死常量（实际代码裸写 64）——清理后复用本名、
     # 收紧为 24（前提：步骤 1 良性语料全绿；每次最多早抓 40 字符）。
     DEGENERACY_LOOP_CHECK_INTERVAL = 24
-    # P10 步骤 2b 防护：同一物理行内 25 字符窗口配对须再向后比对该长度。
-    # 真周期循环窗口之后字符仍一致（与循环单元长度无关）；JSON/数据中
-    # 路径+相邻字段被不同对象引用形成的偶合在该扩展窗口内分歧（实测
-    # 「file...description」配对在 +37 处分歧）→ 偶合豁免。
+    # P10 步骤 2b 防护 + 2026-12-29 F2 误判修复：F2 确认窗**总长** 48 字
+    # （已匹配 loop_min=25 + 需继续一致的扩展 23 字），所有配对（同行/跨行）
+    # 统一适用；流尾不足 48 时推迟到文本继续增长再判。真循环扩展持续一致；
+    # 路径/端点枚举共享前缀很快分歧（tomcat 现网 5 样本实测最大 40 字处分歧，
+    # 均 <48 → 豁免）。旧实现只在同行比较且 avail 可只剩 25 字自比 → 误判。
     DEGENERACY_LOOP_CONFIRM_LEN = 48
+    # vfix5 perf：F2 豁免判定的局部扫描窗（尾窗 500 + 回溯 Action 头/逻辑行）。
+    # 所有 line/fence/action/count 查询限定在该窗口内，避免长文本每次配对 O(n)。
+    DEGENERACY_SCAN_REGION_CHARS = 2048
 
     # F3 字符异常墙（2026-09-29 层 3b）：截断轮输出被垃圾字符（如 "ÿd½ôÿéúÇ"、
     # "max ~ff files"）污染时源头丢弃。正常文本误伤面评估：扩展 Latin-1 连片
@@ -2122,7 +2136,10 @@ class BaseAgent(ABC):
     PUNCT_DRIFT_MIN_LENGTH = 800
     PUNCT_DRIFT_WINDOW = 500
     PUNCT_DRIFT_MIN_MARKS = 3
-    _PUNCT_MARKS = frozenset("。！？；：，、.!?;:\n\r")
+    # vfix5：补 ASCII 逗号（原遗漏——JSON/代码参数列表逗号不计句读，
+    # F4 误伤高逗号密度的结构化输出）；字面转义换行 \\n 在 _has_punctuation_drift
+    # 中单独计数（JSON 字符串内的换行不是实际换行符）。
+    _PUNCT_MARKS = frozenset("。！？；：，、,.!?;:\n\r")
     # P10 步骤 1：F4 数据字面量豁免——尾窗口内成对引号区间字符占比 ≥60%
     # （窗口主体是 hex/base64 等数据而非正文）时不判标点漂移。
     PUNCT_DRIFT_DATA_FRACTION = 0.6
@@ -2290,6 +2307,9 @@ class BaseAgent(ABC):
         ):
             return None
         marks = sum(1 for ch in window if ch in BaseAgent._PUNCT_MARKS)
+        # vfix5：JSON/Action 参数中的字面转义换行（\\n / \\r）等价于实际换行，
+        # 计入句读密度——否则代码/JSON 负载窗（无真实换行、逗号又少）会被 F4 误杀。
+        marks += window.count("\\n") + window.count("\\r")
         if marks < BaseAgent.PUNCT_DRIFT_MIN_MARKS:
             return "F4"
         return None
@@ -2423,27 +2443,42 @@ class BaseAgent(ABC):
             # 与全窗口正向扫描结果逐构造等价（9 类语料实证），成本由
             # O(W²)/轮降为 O(n)/轮。
             win_start = max(0, len(text) - 500)
-            k_lo = max(win_start, prev_len - loop_min)
+            # vfix5b 阻塞2：一次 _detect 调用只构建一次局部扫描上下文（Action 头/
+            # 协议边界索引、局部文本窗），所有配对豁免查询复用，避免 O(n) 全文扫描。
+            # 延迟到首个候选配对再构建：无重复候选的增量轮零额外成本。
+            scan_ctx: Optional[Dict[str, Any]] = None
+            # F2 误判修复（2026-12-29）：待确认配对（avail<CONFIRM_LEN 被
+            # continue 推迟）条件为 len(text)-k<48 即 k>prev_len-48；k_lo 向前
+            # 保留 CONFIRM_LEN，确保该配对在下一轮（文本增长后）仍被重检并
+            # 凑满确认窗（同时覆盖新增长带 [prev_len-loop_min, ...]）。
+            k_lo = max(win_start, prev_len - self.DEGENERACY_LOOP_CONFIRM_LEN)
             k_hi = len(text) - loop_min
             for k in range(k_lo, k_hi + 1):
                 frag = text[k:k + loop_min]
                 i = text.find(frag, win_start, k)
                 if i == -1:
                     continue
-                if self._is_benign_repetition(text, i, k):
+                if scan_ctx is None:
+                    scan_ctx = self._build_scan_context(text)
+                if self._is_benign_repetition(text, i, k, scan_ctx):
                     continue
-                # 同物理行内的窗口配对须确认扩展后缀：真周期循环窗口后
-                # 字符仍一致；JSON 字段/路径引用偶合随即分歧（见常量注释）。
-                ls_i, _ = self._line_anchor(text, i)
-                ls_k, _ = self._line_anchor(text, k)
-                if ls_i == ls_k:
-                    avail = min(
-                        len(text) - i,
-                        len(text) - k,
-                        self.DEGENERACY_LOOP_CONFIRM_LEN,
-                    )
-                    if text[i:i + avail] != text[k:k + avail]:
-                        continue
+                # F2 误判修复（2026-12-29）：所有配对统一要求「连续一致总长
+                # 达 CONFIRM_LEN=48 字」才判真循环（前 loop_min=25 已匹配，
+                # 仍需扩展 23 字一致）。原实现只对同物理行做确认、且 avail 只剩
+                # 25 字时拿刚匹配片段自比（必然相等）→ 路径/端点枚举共享前缀
+                # 跨行重复均被误判 F2。流尾 avail 不足 48 → continue 推迟到
+                # 文本继续增长（k_lo 保留 48 字待确认带）；共享前缀很快分歧
+                # （现网 5 样本实测 ≤40 字处分歧）→ 豁免；真周期循环扩展持续
+                # 一致（33 字循环 3 连、4 连 30 字段等）→ 仍判 F2。
+                required = self.DEGENERACY_LOOP_CONFIRM_LEN
+                avail = min(len(text) - i, len(text) - k, required)
+                if avail < required:
+                    continue
+                if text[i + loop_min:i + required] != text[k + loop_min:k + required]:
+                    continue
+                # vfix3: F2 结构化误报豁免（见 _is_benign_structured_repetition）
+                if self._is_benign_structured_repetition(text, i, k, ctx=scan_ctx):
+                    continue
                 return "F2"
         # F3 字符异常墙：混入垃圾字符（截断/采样崩坏残留）同样判崩坏丢弃
         f3 = self._has_garbled_wall(text)
@@ -2494,30 +2529,401 @@ class BaseAgent(ABC):
                 return True
         return False
 
-    def _is_benign_repetition(
-        self, text: str, first: int, second: int
-    ) -> bool:
-        """P10 步骤 1：F2 良性重复形态判定。
+    # vfix5：Action 头不再限行首——生产实盘模型常写 `...300.Action: read_file`
+    # （Thought 与 Action 同行、句读直连），旧 `^` 锚点漏检首块 → action 块
+    # 混淆为同块，结构化豁免失效（8b0a 19 条中 6 条 / 77d3 中多条多 Action 样本）。
+    # 允许行首或句读标点（。.!?；;）直连/空白后的 Action 头。
+    _ACTION_LINE_RE = re.compile(
+        r"(?m)(?:^|[。.!?；;])\s*(Action:\s*[^\n]+)"
+    )
+    _ACTION_NEXT_LINE_RE = re.compile(
+        r"(?m)(?:^|[。.!?；;])\s*(?:Action:|Thought:|Final Answer:|Observation:)"
+    )
+    _STRUCTURED_JSON_FIELD_RE = re.compile(r'"[^"\n]{1,40}"\s*:\s*')
+    _STRUCTURED_FILE_EXT_RE = re.compile(
+        r"\.(?:java|py|js|ts|jsx|tsx|go|rb|php|cpp|cs|jsp|jspx|xml|html|htm|"
+        r"conf|json|yml|yaml|md)\b",
+        re.I,
+    )
+    # vfix4: 多行结构化 JSON 列表/字段边界分隔（可选行尾引号/闭括号+逗号+
+    # 换行缩进+下一条目/字段起始引号或括号）；支持共享片段从前一字段的逗号
+    # 起算（如 8b0a97f1 Recon 样本 `,\n  "file_path": ...`）。
+    _STRUCTURED_LIST_SPLIT_RE = re.compile(
+        r'(?:"[ \t]*[}\]]?[ \t]*)?,[ \t]*\r?\n[ \t]+["{\[]'
+    )
 
-        - 同一物理行内重复：真循环（行内重复无枚举/样板语义），不豁免；
+    def _build_scan_context(
+        self, text: str, anchor: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """一次性计算局部扫描上下文（阻塞2 性能修复）。
+
+        vfix5b：此前每个 F2 候选配对都在全文上重新 finditer / rfind / count，
+        O(W²·n) 导致大文本检测秒级阻塞事件循环。现在每次 _detect_output_degeneracy
+        （或直接调用豁免方法的测试）按局部窗口（尾窗 500 + 回溯 2048）一次性
+        计算 Action 头/协议边界索引；所有 line/fence/action/count 查询都限定到
+        [lo, hi] 内，配对阶段只做局部窗口/二分定位。
+        """
+        n = len(text)
+        span = self.DEGENERACY_SCAN_REGION_CHARS
+        if anchor is None:
+            lo = max(0, n - span)
+            hi = n
+        else:
+            anchor = max(0, min(n, anchor))
+            lo = max(0, anchor - span)
+            hi = min(n, anchor + span)
+        region = text[lo:hi]
+        action_starts = tuple(
+            m.start(1) for m in self._ACTION_LINE_RE.finditer(text, lo, hi)
+        )
+        boundary_starts = tuple(
+            m.start() for m in self._ACTION_NEXT_LINE_RE.finditer(text, lo, hi)
+        )
+        return {
+            "lo": lo,
+            "hi": hi,
+            "region": region,
+            "action_starts": action_starts,
+            "boundary_starts": boundary_starts,
+            "has_action": ("Action:" in region or "Action Input:" in region),
+        }
+
+    def _action_block_span_at(
+        self, text: str, pos: int, ctx: Optional[Dict[str, Any]] = None
+    ) -> Optional[Tuple[int, int, str]]:
+        """返回 pos 所属/紧邻 Action 块的 (起, 止, 全文)。
+
+        vfix5b：定位只依赖预计算 context 中的 action/boundary 索引（二分），
+        不再对全文跑 finditer；直接测试调用（ctx=None）仅构建 pos 附近局部窗。
+        """
+        if ctx is None:
+            ctx = self._build_scan_context(text, anchor=pos)
+        starts = ctx["action_starts"]
+        if not starts:
+            return None
+        boundaries = ctx["boundary_starts"]
+        hi = ctx["hi"]
+
+        def _block_end(header: int) -> int:
+            first_nl = text.find("\n", header, hi)
+            search_from = first_nl + 1 if first_nl != -1 else hi
+            idx = bisect_left(boundaries, search_from)
+            if idx < len(boundaries):
+                return boundaries[idx]
+            return hi
+
+        prev_idx = bisect_right(starts, pos + 2) - 1
+        prev = starts[prev_idx] if prev_idx >= 0 else None
+        nxt_idx = bisect_left(starts, pos)
+        nxt = starts[nxt_idx] if nxt_idx < len(starts) else None
+        selected = None
+        if prev is not None:
+            end = _block_end(prev)
+            if pos <= end + 2:
+                selected = prev
+            elif nxt is not None and (nxt - pos) <= 120:
+                # prev 块已结束且 pos 落在两动作之间 → 归下一个动作头
+                selected = nxt
+        elif nxt is not None and (nxt - pos) <= 120:
+            selected = nxt
+        if selected is None:
+            return None
+        end = _block_end(selected)
+        return selected, end, text[selected:end].strip()
+
+    def _action_block_at(
+        self, text: str, pos: int, ctx: Optional[Dict[str, Any]] = None
+    ) -> Optional[str]:
+        span = self._action_block_span_at(text, pos, ctx)
+        return span[2] if span else None
+
+    def _physical_line_at(
+        self, text: str, pos: int, ctx: Optional[Dict[str, Any]] = None
+    ) -> Tuple[int, int, str]:
+        if ctx is None:
+            ctx = self._build_scan_context(text, anchor=pos)
+        lo, hi = ctx["lo"], ctx["hi"]
+        if pos < len(text) and text[pos] == "\n":
+            pos += 1
+        ls = max(lo, text.rfind("\n", lo, pos) + 1)
+        le = text.find("\n", pos, hi)
+        if le == -1:
+            le = hi
+        return ls, le, text[ls:le]
+
+    def _logical_line_at(
+        self, text: str, pos: int, ctx: Optional[Dict[str, Any]] = None
+    ) -> Tuple[int, int, str]:
+        """逻辑行：实际换行与 JSON 字面转义 \\n / \\r 均视为行界（局部窗内）。"""
+        if ctx is None:
+            ctx = self._build_scan_context(text, anchor=pos)
+        lo, hi = ctx["lo"], ctx["hi"]
+        if pos < len(text) and text[pos] == "\n":
+            pos += 1
+        starts = [lo]
+        nl = text.rfind("\n", lo, pos)
+        if nl != -1:
+            starts.append(nl + 1)
+        for esc in ("\\n", "\\r"):
+            idx = text.rfind(esc, lo, pos)
+            if idx != -1:
+                starts.append(idx + 2)
+        start = max(starts)
+        ends = [hi]
+        nxt = text.find("\n", pos, hi)
+        if nxt != -1:
+            ends.append(nxt)
+        for esc in ("\\n", "\\r"):
+            idx = text.find(esc, pos, hi)
+            if idx != -1:
+                ends.append(idx)
+        end = min(ends)
+        if end < start:
+            end = hi
+        return start, end, text[start:end]
+
+    @staticmethod
+    def _count_in_context(ctx: Dict[str, Any], needle: str) -> int:
+        """局部窗口内的出现次数（替代 text.count 全文扫描）。"""
+        if not needle or len(needle) > 512:
+            return 1
+        return ctx["region"].count(needle)
+
+    def _is_periodic_cluster(
+        self, text: str, first: int, second: int, ctx: Dict[str, Any]
+    ) -> bool:
+        """同一重复单元连续出现 ≥3 次（同周期簇）→ 真循环。
+
+        vfix5b 阻塞1：同逻辑行/同物理行逐字重复 3/5 次（fenced code 同一行、
+        JSON 转义代码串同一行、数字逗号句等）在此直接判真循环，避免落入
+        后续 2c/旧结构豁免。仅连续同周期重复才算（并行枚举项/重载方法不满足）。
+        """
+        period = second - first
+        if period <= 0:
+            return False
+        hi = ctx["hi"]
+        chunk = min(period, self.DEGENERACY_LOOP_CONFIRM_LEN)
+        if chunk <= 0:
+            return False
+        copies = 1
+        pos = first
+        while pos + period + chunk <= hi and (
+            text[pos:pos + chunk] == text[pos + period:pos + period + chunk]
+        ):
+            copies += 1
+            pos += period
+            if copies >= 3:
+                return True
+        return False
+
+    _CODE_KEYWORD_RE = re.compile(
+        r"(?:^|[\s{;(])(?:public|private|protected|static|final|class|interface"
+        r"|return|throw|throws|import|package|void|def|function|if|for|while"
+        r"|switch|else|catch|try|@Override)\b"
+    )
+    _METHOD_CALL_RE = re.compile(r"[A-Za-z_][\w.]*\([^()\n]{0,120}\)")
+
+    def _in_code_context(
+        self, text: str, pos: int, ctx: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """pos 是否处于代码块 / 转义 JSON 代码串 / JSON 字段行上下文（vfix5）。
+
+        vfix5b：rfind/find/count 全部限定在局部扫描窗口内（不再全文扫描）。
+        仅用于 F2 结构化豁免：正常散文重复不得借代码上下文逃逸（d3 真循环
+        样本 28/30 的散文引用行不满足：行 1 无 JSON/代码结构）。
+        """
+        if ctx is None:
+            ctx = self._build_scan_context(text, anchor=pos)
+        lo, hi = ctx["lo"], ctx["hi"]
+        idx = text.rfind("```", lo, pos)
+        if idx != -1:
+            after = text[idx + 3:idx + 16]
+            if after[:1] and after[:1] not in "\r\n":
+                if text.find("```", pos, hi) != -1:
+                    return True
+        near = text[max(lo, pos - 16):min(hi, pos + 16)]
+        if "```" in near:
+            return True
+        _, _, line = self._physical_line_at(text, pos, ctx)
+        lit_n = line.count("\\n") + line.count("\\r")
+        lit_q = line.count('\\"')
+        if lit_n >= 2 and any(ch in line for ch in "{}();"):
+            return True
+        if lit_q >= 2 and any(ch in line for ch in "{}();:"):
+            if '":' in line or "\\n" in line or '\\"' in line:
+                return True
+        stripped = line.lstrip()
+        if stripped.startswith(("{", "[", '"', "<")) and (
+            '":' in line or ("<" in line and ">" in line)
+        ):
+            return True
+        if self._CODE_KEYWORD_RE.search(line) and any(ch in line for ch in "{}();"):
+            return True
+        if any(ch in line for ch in "{}") and ";" in line:
+            return True
+        return False
+
+    @staticmethod
+    def _common_suffix_len(a: str, b: str) -> int:
+        n = 0
+        lim = min(len(a), len(b))
+        while n < lim and a[len(a) - 1 - n] == b[len(b) - 1 - n]:
+            n += 1
+        return n
+
+    def _is_benign_structured_repetition(
+        self, text: str, first: int, second: int,
+        ctx: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """vfix3: F2 结构化模板豁免（Action 协议头 / JSON 字段 / 代码字面量 / 路径列表）。
+
+        vfix5 扩展（8b0a/77d3 实盘 63 样本回放）：
+        - 多 Action 块：按命中点所属 Action 块比较（不同块参数不同 → 合法并行；
+          同块内容逐字相同 → 真循环；同一块内参数中段共享 → 交给代码/JSON 规则）；
+        - 代码/JSON 上下文重复：两处逻辑行/前缀不同 → 结构模板；逻辑行逐字
+          相同且非样板 → 先判真循环 False（阻塞1修复）；
+        - 跨物理行不同内容的共享技术片段（方法签名含括号 / 文件扩展名 / 数字索引
+          枚举）→ 结构模板（阻塞1修复：统一要求 ls1 != ls2 且 line1 != line2）；
+        - 2c 之前先判 cont >= 72 真循环守卫；局部扫描 context 防全文性能灾难。
+
+        真周期循环（完整相同 Action 块反复、长连续相同片段、同周期重复 >=3 次）
+        仍返回 False。
+        """
+        if ctx is None:
+            ctx = self._build_scan_context(text, anchor=min(first, second))
+        floor, hi = ctx["lo"], ctx["hi"]
+        seg = text[first:min(hi, first + self.DEGENERACY_LOOP_CONFIRM_LEN)]
+        # 1) ReAct 多动作块：不同块参数不同 → 合法并行；不同块完整块相同 → 真循环
+        if ctx["has_action"]:
+            span1 = self._action_block_span_at(text, first, ctx)
+            span2 = self._action_block_span_at(text, second, ctx)
+            if span1 is not None and span2 is not None:
+                if span1[0] != span2[0]:
+                    return span1[2] != span2[2]
+        # 2) 延续长度 / 物理行锚点（限定局部窗口）
+        cont = 0
+        limit = min(len(text) - first, len(text) - second, 96)
+        while cont < limit and text[first + cont] == text[second + cont]:
+            cont += 1
+        ls1, _ = self._line_anchor(text, first, floor)
+        ls2, _ = self._line_anchor(text, second, floor)
+        le1 = text.find("\n", ls1, hi)
+        le2 = text.find("\n", ls2, hi)
+        line1 = text[ls1:le1 if le1 != -1 else hi]
+        line2 = text[ls2:le2 if le2 != -1 else hi]
+        # 阻塞1：两物理行逐字相同且非样板（不同行）、且该整行局部窗出现 >=3 次
+        # → 先判真循环 False（3/5 次重复反例必命中；2 次引用同一代码行仍走上下文）。
+        if (
+            ls1 != ls2
+            and line1 == line2
+            and not self._BOILERPLATE_LINE_RE.match(line1)
+            and self._count_in_context(ctx, line1) >= 3
+        ):
+            return False
+        # 阻塞1：同一重复单元连续出现 >=3 次（同周期簇）→ 真循环 False，
+        # 覆盖同逻辑行/同物理行的 fenced code、JSON 转义代码串、数字逗号句。
+        if self._is_periodic_cluster(text, first, second, ctx):
+            return False
+        # 2a 多行结构化列表/条目共享后缀：不同行且行内容不同，跨条目分隔 → 列表
+        if cont and "\n" in text[first:first + cont] and ls1 != ls2:
+            if (
+                line1 != line2
+                and self._STRUCTURED_LIST_SPLIT_RE.search(
+                    text[first:first + cont]
+                )
+            ):
+                return True
+        # 2b 代码/JSON 上下文：两处逻辑行不同或局部前缀不同 → 重载/分支/引用片段；
+        #    逻辑行逐字相同且非样板（不同位置）→ 先判真循环 False。
+        if self._in_code_context(text, first, ctx) and self._in_code_context(
+            text, second, ctx
+        ):
+            lstart1, _, lline1 = self._logical_line_at(text, first, ctx)
+            lstart2, _, lline2 = self._logical_line_at(text, second, ctx)
+            pfx1 = text[max(floor, first - 64):first]
+            pfx2 = text[max(floor, second - 64):second]
+            if (
+                lstart1 != lstart2
+                and lline1 == lline2
+                and lline1
+                and not self._BOILERPLATE_LINE_RE.match(lline1)
+                and self._count_in_context(ctx, lline1) >= 3
+            ):
+                return False
+            if lline1 == lline2 and lstart1 == lstart2 and cont >= 72:
+                return False
+            if lline1 != lline2:
+                return True
+            if pfx1 != pfx2 and not (
+                lstart1 != lstart2
+                and self._count_in_context(ctx, lline1) >= 3
+            ):
+                return True
+        # 阻塞1：cont >= 72 真循环守卫提前到 2c 之前（防 2c 先豁免长延续）。
+        if cont >= 72:
+            return False
+        # 2c 共享技术片段：所有规则统一要求跨物理行且行内容不同（阻塞1修复）
+        if ls1 != ls2 and line1 != line2:
+            shared_ext = text[first:first + max(cont, self.DEGENERACY_LOOP_MIN)]
+            if self._STRUCTURED_FILE_EXT_RE.search(shared_ext):
+                return True
+            if self._METHOD_CALL_RE.search(shared_ext):
+                return True
+            digits = sum(ch.isdigit() for ch in shared_ext)
+            if digits >= 3 and (
+                shared_ext.count(",") >= 2
+                or shared_ext.count('"') >= 2
+                or shared_ext.count("'") >= 2
+            ):
+                return True
+        # 3) 旧短前缀模板豁免（局部上下文）
+        ctx1 = text[max(floor, first - 25): min(hi, first + 75)]
+        ctx2 = text[max(floor, second - 25): min(hi, second + 75)]
+        if "\\n" in seg or "{\\n" in ctx1 or "{\\n" in ctx2:
+            return True
+        if self._STRUCTURED_JSON_FIELD_RE.search(seg):
+            return True
+        if sum(seg.count(ch) for ch in "(){}[]=;") >= 3:
+            return True
+        ctx_punct1 = sum(ctx1.count(ch) for ch in "(){}[]=;")
+        ctx_punct2 = sum(ctx2.count(ch) for ch in "(){}[]=;")
+        if ctx_punct1 >= 4 and ctx_punct2 >= 4:
+            return True
+        if re.search(r"(?:[A-Za-z_]\w*\.){2,}[A-Za-z_]\w*", seg):
+            return True
+        if re.search(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){2,}", seg):
+            return True
+        if self._STRUCTURED_FILE_EXT_RE.search(seg):
+            return True
+        return False
+
+    def _is_benign_repetition(
+        self, text: str, first: int, second: int,
+        ctx: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """P10 步骤 1：F2 良性重复形态判定（vfix5b：行锚点/行切片限局部窗口）。
+
+        - 同一物理行内重复：真循环，不豁免；
         - 跨行且两处列偏移相同：整行相同 → 仅 import/include 样板行豁免
-          （P10 终审 Fix-3：该整行在尾窗口出现 ≥8 行时不豁免，仍判 F2）；
+          （该整行在尾窗口出现 ≥8 行时不豁免，仍判 F2）；
           行后缀分歧（仅共享前缀）→ 编号枚举/列表，豁免；
-        - 跨行但列偏移不同：命中。
+        - 跨行但列偏移不同：共享 ≥25 字行尾公共后缀（编号枚举/统计尾巴）→
+          豁免；否则命中。
         位置恰在 '\\n' 上时视为下一物理行的起点（跨行边界片段）。
         """
-        ls1, off1 = self._line_anchor(text, first)
-        ls2, off2 = self._line_anchor(text, second)
+        if ctx is None:
+            ctx = self._build_scan_context(text, anchor=min(first, second))
+        floor, hi = ctx["lo"], ctx["hi"]
+        ls1, off1 = self._line_anchor(text, first, floor)
+        ls2, off2 = self._line_anchor(text, second, floor)
         if ls1 == ls2:
             return False
-        if off1 != off2:
-            return False
-        le1 = text.find("\n", ls1)
+        le1 = text.find("\n", ls1, hi)
         if le1 == -1:
-            le1 = len(text)
-        le2 = text.find("\n", ls2)
+            le1 = hi
+        le2 = text.find("\n", ls2, hi)
         if le2 == -1:
-            le2 = len(text)
+            le2 = hi
         line1 = text[ls1:le1]
         line2 = text[ls2:le2]
         if line1 == line2 and self._BOILERPLATE_LINE_RE.match(line1):
@@ -2530,14 +2936,23 @@ class BaseAgent(ABC):
             return count < self.BOILERPLATE_REPEAT_MAX
         if line1 == line2:
             return False
+        # vfix5：跨行两行内容不同但共享 ≥25 字行尾公共后缀 → 结构模板豁免。
+        if self._common_suffix_len(line1, line2) >= self.DEGENERACY_LOOP_MIN:
+            return True
+        if off1 != off2:
+            return False
         return True
 
     @staticmethod
-    def _line_anchor(text: str, pos: int) -> Tuple[int, int]:
-        """返回 (物理行起点, 列偏移)；pos 恰在 '\\n' 上视为下一行起点。"""
+    def _line_anchor(text: str, pos: int, floor: int = 0) -> Tuple[int, int]:
+        """返回 (物理行起点, 列偏移)；pos 恰在 '\\n' 上视为下一行起点。
+        floor 限定回溯范围（局部窗口），不改变小文本/直接测试语义。
+        """
         if pos < len(text) and text[pos] == "\n":
             return pos + 1, 0
-        line_start = text.rfind("\n", 0, pos) + 1
+        line_start = text.rfind("\n", floor, pos) + 1
+        if line_start < floor:
+            line_start = floor
         return line_start, pos - line_start
 
     # ============ X1/X2/X3：tool_calls 通道健壮化（2026-09-27） ============

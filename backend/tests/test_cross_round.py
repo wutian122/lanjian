@@ -58,6 +58,16 @@ class TestCrossRoundContext:
         assert "echo pwned" not in prompt
         assert "Action: finish" not in prompt
 
+    def test_to_prompt_uses_reference_wording_for_uncovered_gaps(self):
+        """覆盖率非门禁：跨轮缺口仅作参考，不得用必须口径；保留『未覆盖』知识模块触发词"""
+        ctx = CrossRoundContext(gaps=["D4_deserialization"])
+        prompt = ctx.to_prompt()
+        assert "未覆盖维度" in prompt
+        assert "建议补充，仅作参考" in prompt
+        assert "R2 可参考" in prompt
+        assert "R2 必须遵循" not in prompt
+        assert "R2 必须补充" not in prompt
+
     def test_prompt_total_length_capped(self):
         """to_prompt 输出总长度应有上限"""
         ctx = CrossRoundContext(

@@ -119,9 +119,10 @@ async def test_f4_guard_after_compliant_batch_uses_normal_release():
     message = await agent._dispatch_agent({"agent": "analysis", "task": "再扫一轮", "context": ""})
 
     assert agent._output_floor_violated is False
-    assert "覆盖率门禁已自动放行" in message, (
-        "最近批次合规时必须走正常自动放行，而非 floor 违规收口"
+    assert "你可以直接 finish" in message, (
+        "最近批次合规时必须走正常放行，而非 floor 违规收口"
     )
+    assert "覆盖率" not in message, "覆盖率不再作为完成门禁文案"
     assert "产出下限违规" not in message, "粘滞位已撤销，不得再指控违规"
     assert not [
         o for o in agent._gate_observations if o.get("gate") == "output_floor"

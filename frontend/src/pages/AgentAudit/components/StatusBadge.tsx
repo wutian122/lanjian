@@ -14,6 +14,7 @@ const STATUS_LABELS: Record<string, string> = {
   pending: "待处理",
   running: "运行中",
   completed: "已完成",
+  completed_with_gaps: "已完成(有缺口)",
   failed: "失败",
   cancelled: "已取消",
   queued: "排队中",

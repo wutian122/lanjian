@@ -111,7 +111,7 @@ def test_soft_evidence_with_real_attempt_still_upgraded():
     assert (
         normalized["verification_status"] == "static_confirmed"
     ), f"真实执行过的 finding 软证据升级应保持，got {normalized['verification_status']}"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
     assert "沙箱受限" in str(normalized.get("verification_method") or "")
 
 
@@ -196,4 +196,4 @@ def test_static_only_attempt_confirmed_without_soft_evidence_pieces():
     }
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False

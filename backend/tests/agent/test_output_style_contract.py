@@ -18,3 +18,10 @@ def test_contract_not_duplicated():
     once = inject_agent_contract("你是审计 Agent", max_iterations=30)
     twice = inject_agent_contract(once, max_iterations=30)
     assert twice == once
+
+
+def test_contract_header_fields_are_optional():
+    """覆盖率非门禁：HEADER 覆盖维度/补漏方向仅建议，不作必须约束。"""
+    prompt = inject_agent_contract("你是审计 Agent", max_iterations=30)
+    assert "HEADER 中建议包含（可选，仅作参考）" in prompt
+    assert "HEADER 中必须包含" not in prompt

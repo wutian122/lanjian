@@ -253,23 +253,6 @@ class Settings(BaseSettings):
     RAG_CHUNK_OVERLAP: int = 50  # 浠ｇ爜鍧楅噸鍙狅紙Token锛?
     RAG_TOP_K: int = 10  # 妫€绱㈣繑鍥炴暟閲?
 
-    # ============ v3.1 Fusion: code-audit-main 铻嶅悎閰嶇疆 ============
-
-    # Feature Flags 鈥?鍚勭粍浠跺彲鐙珛寮€鍏?
-    ENABLE_COVERAGE_TRACKING: bool = True       # D1-D10 瑕嗙洊鐭╅樀
-    ENABLE_ANTI_HALLUCINATION: bool = True      # 澧炲己闃插够瑙夎鍒?
-    ENABLE_AGENT_CONTRACT: bool = True          # Agent 鍚堢害绾︽潫
-    ENABLE_CONTROL_DRIVEN_AUDIT: bool = True    # 鎺у埗椹卞姩瀹¤ (D3/D9)
-    ENABLE_ATTACK_CHAINS: bool = False          # 鏀诲嚮閾炬嫾瑁?(瀹為獙鎬?
-    ENABLE_FP_KILL_SWITCH: bool = False         # 璇姤 Kill Switch (瀹為獙鎬?
-
-    # Agent 鍚堢害閰嶇疆 (鏉ヨ嚜 code-audit-main)
-    AGENT_MAX_TURNS: int = 50                   # 姣廇gent鏈€澶ц疆娆?
-    DEEP_AUDIT_R1_TURNS: int = 25               # 娣卞害瀹¤ R1 杞
-    DEEP_AUDIT_R2_TURNS: int = 20               # 娣卞害瀹¤ R2 杞
-    COVERAGE_TERMINATION_THRESHOLD: int = 8     # 瑕嗙洊鐭╅樀缁堟闃堝€?(/10)
-    COVERAGE_MIN_FINDINGS: int = 10             # 鏈€灏戝彂鐜版暟鎵嶅彲杩涘叆 REPORT
-
     class Config:
         case_sensitive = True
         env_file = ".env"

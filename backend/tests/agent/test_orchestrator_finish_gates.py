@@ -1,9 +1,9 @@
-﻿"""Orchestrator 弹性终止门禁回归测试。
+﻿"""Orchestrator 终止门禁与覆盖率参考评估回归测试。
 
-验证三层门禁（沙箱证据 / 软覆盖率 / 硬覆盖率）已恢复：
+覆盖率已不再作为完成强制门禁，验证保留能力：
 - _has_valid_sandbox_evidence 正确判定沙箱验证证据
-- _evaluate_current_coverage 返回覆盖率报告
-- _hard_coverage_block_count 门禁字段存在
+- _evaluate_current_coverage 返回覆盖率参考报告
+- _hard_coverage_block_count 字段兼容保留
 - _convert_recon_high_risk_area_to_finding 高风险区不作为 findings
 """
 from app.services.agent.agents.orchestrator import OrchestratorAgent

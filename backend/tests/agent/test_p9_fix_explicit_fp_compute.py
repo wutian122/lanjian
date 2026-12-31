@@ -27,8 +27,15 @@ def _confirmed_attempt():
     return {
         "success": True,
         "exit_code": 0,
+        "expected_nonce": "6cc1b9fd4896c36edf841b0c6e3cebaa",
+        "proof_token": "SQL_POC_6cc1b9fd4896c36edf841b0c6e3cebaa",
+        "template_kind": "target_causal",
+        "nonce_provenance": "server_registered",
         "target_ref": "proj/app/sink.py:12",
-        "evidence_summary": "VULNERABILITY_CONFIRMED: sql injection proof executed in sandbox",
+        "evidence_summary": (
+            "VULNERABILITY_CONFIRMED: sql injection proof executed in sandbox; "
+            "proof_token=SQL_POC_6cc1b9fd4896c36edf841b0c6e3cebaa"
+        ),
     }
 
 
@@ -110,7 +117,7 @@ def test_derived_fp_with_static_evidence_recomputes_static_confirmed():
     out = agent._normalize_verification_outcome(finding)
 
     assert out["verification_status"] == "static_confirmed"
-    assert out["is_verified"] is True
+    assert out["is_verified"] is False
 
 
 def test_reverify_path_derived_fp_recomputes_without_lock_flag():
@@ -183,3 +190,8 @@ def test_explicit_fp_lock_preserves_preexisting_verification_note():
 
     assert out["verification_note"] == "人工已确认为测试桩代码，非真实 sink"
     assert out["verification_status"] == "false_positive"
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("6cc1b9fd4896c36edf841b0c6e3cebaa", "SQL_POC_6cc1b9fd4896c36edf841b0c6e3cebaa", "target_causal")

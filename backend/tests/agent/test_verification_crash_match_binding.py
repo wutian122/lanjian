@@ -46,7 +46,14 @@ def _lineless_attempt() -> dict:
         "success": True,
         "exit_code": 0,
         "target_ref": "config/src/main/java/com/alibaba/nacos/config/server/controller/v3/ConfigOpsControllerV3.java",
-        "evidence_summary": "VULNERABILITY_CONFIRMED: derbyOps executes arbitrary SELECT SQL",
+        "expected_nonce": "0ce9f541512abab056ede9c611d44260",
+        "proof_token": "SQL_POC_0ce9f541512abab056ede9c611d44260",
+        "template_kind": "target_causal",
+        "nonce_provenance": "server_registered",
+        "evidence_summary": (
+            "VULNERABILITY_CONFIRMED: derbyOps executes arbitrary SELECT SQL; "
+            "proof_token=SQL_POC_0ce9f541512abab056ede9c611d44260"
+        ),
         "command": "python3 -c 'print(\"VULNERABILITY_CONFIRMED\")'",
         "fabricated": False,
     }
@@ -200,3 +207,8 @@ def test_all_sink_patterns_are_valid_regex():
             for p in pats:
                 assert re.compile(p) is not None or True
                 re.compile(p)
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("0ce9f541512abab056ede9c611d44260", "SQL_POC_0ce9f541512abab056ede9c611d44260", "target_causal")

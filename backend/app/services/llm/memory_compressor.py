@@ -149,17 +149,44 @@ class MemoryCompressor:
         if not old_msgs:
             return messages
         
-        # 压缩较早的消息
-        compressed = self._compress_messages(old_msgs)
+        # vfix3: 原始任务消息中携带待验证 findings 列表的初始消息不可压缩丢失
+        pinned_msgs: List[Dict[str, Any]] = []
+        compressible_old: List[Dict[str, Any]] = []
+        first_user_seen = False
+        for msg in old_msgs:
+            if msg.get("role") == "user" and not first_user_seen:
+                first_user_seen = True
+                if self._is_pinned_context_message(msg):
+                    pinned_msgs.append(msg)
+                    continue
+            compressible_old.append(msg)
+
+        # 压缩较早的普通消息
+        compressed = self._compress_messages(compressible_old) if compressible_old else []
         
-        # 重新组合
-        result = system_msgs + compressed + recent_msgs
+        # 重新组合（固定上下文置前，保留原始 findings 清单）
+        result = system_msgs + pinned_msgs + compressed + recent_msgs
         
         new_total = sum(get_message_tokens(msg) for msg in result)
         logger.info(f"Compression complete: {total_tokens} -> {new_total} tokens ({100 - new_total * 100 // total_tokens}% reduction)")
         
         return result
     
+    @staticmethod
+    def _is_pinned_context_message(msg: Dict[str, Any]) -> bool:
+        """vfix3: 识别携带结构化 findings/待验证清单的原始任务消息（禁止压丢）。"""
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            return False
+        text = extract_message_text(msg)
+        low = text.lower()
+        if "findings" in low and any(
+            k in low for k in ("file_path", "vulnerability_type", "line_start", "title")
+        ):
+            return True
+        if any(k in text for k in ("待验证", "验证以下", "以下发现", "验证清单")):
+            return True
+        return False
+
     def _compress_messages(
         self,
         messages: List[Dict[str, Any]],

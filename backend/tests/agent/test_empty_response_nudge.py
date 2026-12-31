@@ -158,6 +158,15 @@ def _scripted_chat_stream(rounds):
         elif form == "other_empty":
             yield {"type": "done", "content": "",
                    "usage": {"total_tokens": 0}, "finish_reason": "stop"}
+        elif form == "degenerate":
+            _frag = "international law human rights rule of lawdemocracy"[:30]
+            _text = "前缀。" + _frag * 4
+            yield {"type": "token", "kind": "content", "content": _text,
+                   "accumulated": _text, "accumulated_content": _text,
+                   "accumulated_reasoning": ""}
+            yield {"type": "done", "content": _text, "reasoning": "",
+                   "accumulated": _text,
+                   "usage": {"total_tokens": 10}, "finish_reason": "stop"}
         elif form == "tool_calls":
             yield {
                 "type": "done", "content": "", "reasoning": "",
@@ -448,7 +457,7 @@ def _make_orchestrator_agent(caps):
     agent.emit_thinking = AsyncMock()
     agent.check_messages = lambda: []
     agent._check_token_budget_exceeded = lambda: False
-    # 覆盖率门禁桩为充分覆盖，让 finish 直达收尾
+    # 覆盖率参考统计桩（不再作为完成门禁）
     agent._evaluate_current_coverage = lambda: SimpleNamespace(
         is_sufficient=True, covered_count=10, gaps=[],
     )
@@ -666,3 +675,38 @@ async def test_orchestrator_five_consecutive_empty_stop_unchanged(monkeypatch):
     assert any("连续收到空响应，停止编排" in t for t in error_texts), (
         f"5 连空必须发停止编排 error 事件，实际: {error_texts}"
     )
+
+@pytest.mark.asyncio
+async def test_recon_degenerate_discard_separate_from_empty_count(tmp_path):
+    """vfix3：F2 丢弃按 degenerate 计数，不再消耗 empty_retry_count / 不触发空响应回退。"""
+    agent = _make_recon_agent()
+    agent.llm_service.chat_completion_stream = _scripted_chat_stream([
+        {"form": "degenerate"},
+        {"form": "ok", "text": _RECON_FINAL_TEXT},
+    ])
+    result = await agent.run({
+        "project_info": {"name": "p", "root": str(tmp_path)},
+        "config": {},
+    })
+    assert result.success, f"degenerate 后重试应成功: {result.error}"
+    assert agent._empty_retry_count == 0, "degenerate 不得计入空响应重试计数"
+    msgs = _user_messages(agent)
+    assert any("重复检测丢弃" in c for c in msgs)
+    assert any("禁止同轮并行多个 Action" in c for c in msgs)
+
+
+@pytest.mark.asyncio
+async def test_recon_degenerate_limit_uses_own_counter(tmp_path):
+    """vfix3：连续 degenerate 达 DEGENERATE_RETRY_LIMIT 独立回退；empty 计数保持 0。"""
+    agent = _make_recon_agent()
+    agent.llm_service.chat_completion_stream = _scripted_chat_stream(
+        [{"form": "degenerate"}] * 10
+    )
+    result = await agent.run({
+        "project_info": {"name": "p", "root": str(tmp_path)},
+        "config": {},
+    })
+    assert result.success is False
+    assert "连续输出被重复检测丢弃" in (result.error or "")
+    assert getattr(agent, "_empty_retry_count", 0) == 0
+    assert agent._degenerate_retry_count == agent.DEGENERATE_RETRY_LIMIT

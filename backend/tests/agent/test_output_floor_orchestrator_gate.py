@@ -5,8 +5,8 @@
   （source="semgrep_fallback"、confidence=0.5、needs_verification=true）落库，
   进入 Verification 验证队列；有 Analysis 产出时兜底不触发；
 - Analysis 强制总结返回 output_floor_violated=true 时，max_dispatch 达限不再
-  无条件自动放行 finish：有兜底候选则引导沙箱验证（不放行覆盖率门禁），
-  无任何可验证产出则记 gate="output_floor" observation 并按覆盖不足收口
+  无条件自动放行 finish：有兜底候选则引导沙箱验证（不提前收口），
+  无任何可验证产出则记 gate="output_floor" observation 并按产出下限违规收口
   （completed_with_gaps，coverage_bypass reason=output_floor_violated）；
 - Task 9 Important 交接：recon 侦察线索（source="recon"/"recon_high_risk"）
   是上下文线索而非漏洞发现：不进报告/落库/验证队列、不计门禁口径
@@ -175,7 +175,7 @@ async def test_recon_only_findings_still_trigger_fallback():
 
 @pytest.mark.asyncio
 async def test_output_floor_violated_with_fallback_candidates_no_auto_release():
-    """violated=true 且 Semgrep 兜底有候选：不自动放行覆盖率门禁，
+    """violated=true 且 Semgrep 兜底有候选：不提前按缺口收口，
     记 output_floor observation，引导 verification 验证兜底候选。"""
     agent = _make_orch()
     agent.sub_agents = {"analysis": object()}
@@ -190,7 +190,7 @@ async def test_output_floor_violated_with_fallback_candidates_no_auto_release():
 
     # 兜底候选落库
     assert len(agent._actionable_findings()) == 3
-    # 覆盖率门禁未被自动放行
+    # 未提前收口（覆盖率不足不再作为完成门禁）
     assert agent._coverage_bypassed is False
     assert agent._hard_coverage_block_count < 3
     # 门禁 observation 记录
@@ -223,8 +223,8 @@ async def test_output_floor_violated_empty_closes_with_gaps():
 
 
 @pytest.mark.asyncio
-async def test_non_violated_max_dispatch_keeps_auto_bypass():
-    """未违规（既有行为回归保护）：max_dispatch 达限仍自动放行覆盖率门禁。"""
+async def test_non_violated_max_dispatch_releases_without_coverage_gate():
+    """未违规：max_dispatch 达限直接引导 finish，不再提覆盖率门禁。"""
     agent = _make_orch()
     agent.sub_agents = {"analysis": object()}
     agent._dispatched_tasks = {"analysis": 3}
@@ -233,8 +233,9 @@ async def test_non_violated_max_dispatch_keeps_auto_bypass():
 
     message = await agent._dispatch_agent({"agent": "analysis", "task": "再扫一轮", "context": ""})
 
-    assert agent._hard_coverage_block_count >= 3
-    assert "覆盖率门禁已自动放行" in message
+    assert agent._coverage_bypassed is False
+    assert "覆盖率" not in message
+    assert "你可以直接 finish" in message
 
 
 def test_analysis_floor_signal_ingested_sticky():
@@ -388,9 +389,10 @@ async def test_violated_sticky_with_later_output_uses_normal_release():
 
     message = await agent._dispatch_agent({"agent": "analysis", "task": "再扫", "context": ""})
 
-    # 走正常自动放行（与未违规同路径）
-    assert "覆盖率门禁已自动放行" in message
-    assert agent._hard_coverage_block_count >= 3
+    # 走正常放行（与未违规同路径），不再提覆盖率门禁
+    assert "覆盖率" not in message
+    assert "你可以直接 finish" in message
+    assert agent._coverage_bypassed is False
     # 不得出现矛盾文案
     assert "0 个 Semgrep 兜底候选" not in message
     assert "验证 0 个" not in message

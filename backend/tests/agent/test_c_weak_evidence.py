@@ -63,7 +63,7 @@ def test_weak_evidence_fallback_then_static_confirmed():
     agent._attach_runtime_sandbox_attempts(finding)
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
 
 
 def test_strict_match_takes_priority_over_weak_fallback():
@@ -76,7 +76,14 @@ def test_strict_match_takes_priority_over_weak_fallback():
             "exit_code": 0,
             "command": "python3 poc.py Target: app/server.py:80",
             "target_ref": "app/server.py:80",
-            "evidence_summary": "VULNERABILITY_CONFIRMED: path traversal verified",
+            "expected_nonce": "cbced97deb6cd9994dbf1ac67510e553",
+            "proof_token": "SQL_POC_cbced97deb6cd9994dbf1ac67510e553",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
+            "evidence_summary": (
+                "VULNERABILITY_CONFIRMED: path traversal verified; "
+                "proof_token=SQL_POC_cbced97deb6cd9994dbf1ac67510e553"
+            ),
         }
     ]
     finding = {
@@ -208,3 +215,8 @@ def test_weak_fallback_rejects_empty_evidence():
     }
     agent._attach_runtime_sandbox_attempts(finding)
     assert not finding.get("sandbox_attempts") or len(finding["sandbox_attempts"]) == 0
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("cbced97deb6cd9994dbf1ac67510e553", "SQL_POC_cbced97deb6cd9994dbf1ac67510e553", "target_causal")

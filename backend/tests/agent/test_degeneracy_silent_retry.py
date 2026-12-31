@@ -74,6 +74,44 @@ class TestDetectOutputDegeneracy:
         assert agent._detect_output_degeneracy("") is None
         assert agent._detect_output_degeneracy("正常短文本") is None
 
+    # ---- 2026-12-29 F2 误判修复回归（tomcat 现网 5 条 F2 误报样本）----
+    def test_real_tomcat_path_enumeration_not_flagged(self):
+        """现网 tomcat 任务 5 条 F2 样本（实为正常路径/端点枚举）修复后必须不判崩坏。"""
+        from pathlib import Path
+        fixture = Path(__file__).parent / "fixtures" / "degeneracy_tomcat_samples.json"
+        tails = json.loads(fixture.read_text(encoding="utf-8"))
+        assert len(tails) == 5
+        for idx, tail in enumerate(tails):
+            agent = _make_agent()
+            assert agent._detect_output_degeneracy(tail) is None, f"sample {idx} misflagged"
+
+    def test_same_line_shared_path_prefix_not_flagged(self):
+        """同一物理行 JSON 内多处路径共享 >=25 字前缀（前缀后很快分歧）不得判 F2。"""
+        agent = _make_agent()
+        text = (
+            'Action Input: {"agent":"recon","task":"对 Tomcat 项目做信息收集与攻击面测绘：'
+            '1) 确认目录结构与模块划分 java/org/apache/catalina/manager/HTMLManagerServlet.java、'
+            'java/org/apache/catalina/servlets/DefaultServlet.java、'
+            'java/org/apache/catalina/connector/Request.java、java/org/apache/catalina/core/StandardContext.java；'
+            '2) 核实 Semgrep 热点文件路径与上下文上下文待确认"}'
+        )
+        assert agent._detect_output_degeneracy(text) is None
+
+    def test_short_same_line_repeat_deferred_until_confirm_len(self):
+        """流尾共享前缀（扩展匹配 <48）不得凭已匹配的 25 字自证循环（旧 avail 缺陷）。"""
+        agent = _make_agent()
+        prefix = "java/org/apache/catalina/"
+        text = ("分析开始。热点文件包括：" + prefix + "manager/HTMLManagerServlet.java；"
+                "另见:" + prefix + "servlets/DefaultServlet.java")
+        assert agent._detect_output_degeneracy(text) is None
+
+    def test_cross_line_true_loop_still_detected(self):
+        """跨行（整行重复）的真周期循环仍判 F2（统一确认窗不误放）。"""
+        agent = _make_agent()
+        frag = "international law human rights rule of lawdemocracy"[:30]
+        text = "分析开始。\n" + (frag + "\n") * 4
+        assert agent._detect_output_degeneracy(text) == "F2"
+
 
 class TestStreamSilentRetry:
     def _stream_agent(self, scripted: List[List[Dict[str, Any]]]):

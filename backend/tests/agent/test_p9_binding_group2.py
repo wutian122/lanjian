@@ -320,9 +320,14 @@ class TestAlignedDowngrade:
         return {
             "success": True,
             "exit_code": 0,
+            "expected_nonce": "c6d451bd1e136c544d7533fcf51c6720",
+            "proof_token": "SQL_POC_c6d451bd1e136c544d7533fcf51c6720",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
             "evidence_summary": (
                 "PoC stdout lines ... VULNERABILITY_CONFIRMED target reachable "
-                "metadata endpoint responded " + "x" * 40
+                "metadata endpoint responded proof_token=SQL_POC_c6d451bd1e136c544d7533fcf51c6720 "
+                + "x" * 40
             ),
             "command": "python3 /tmp/poc_0.py",
             "target_ref": "app/s.py:22",
@@ -344,7 +349,7 @@ class TestAlignedDowngrade:
 
         assert out["verification_status"] == VerificationStatus.STATIC_CONFIRMED
         assert out["verdict"] == VerificationStatus.STATIC_CONFIRMED
-        assert out["is_verified"] is True
+        assert out["is_verified"] is False
         assert "顺序归并证据，请人工复核" in out["verification_note"]
         # 对齐标记不得在归一化中丢失（供下游分桶）
         assert out.get("_aligned_by_order") is True
@@ -634,9 +639,14 @@ class TestFinalEvidenceSweep:
         return {
             "success": True,
             "exit_code": 0,
+            "expected_nonce": "2ba1f91a529a60c8a5ae9e4024dc8274",
+            "proof_token": "SQL_POC_2ba1f91a529a60c8a5ae9e4024dc8274",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
             "evidence_summary": (
                 "PoC stdout lines ... VULNERABILITY_CONFIRMED target verified "
-                "endpoint responded " + "x" * 40
+                "endpoint responded proof_token=SQL_POC_2ba1f91a529a60c8a5ae9e4024dc8274 "
+                + "x" * 40
             ),
             "command": command,
             "target_ref": target_ref,
@@ -777,3 +787,9 @@ class TestFinalEvidenceSweep:
         o._all_findings = [finding]
         assert o._final_evidence_sweep() == 1
         assert attempt in finding["sandbox_attempts"]
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("c6d451bd1e136c544d7533fcf51c6720", "SQL_POC_c6d451bd1e136c544d7533fcf51c6720", "target_causal")
+_reg_server_nonce("2ba1f91a529a60c8a5ae9e4024dc8274", "SQL_POC_2ba1f91a529a60c8a5ae9e4024dc8274", "target_causal")

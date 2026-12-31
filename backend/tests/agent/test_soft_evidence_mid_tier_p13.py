@@ -67,7 +67,7 @@ def test_mid_tier_snippet_dataflow_below_075_upgraded():
     assert (
         normalized["verification_status"] == "static_confirmed"
     ), f"中档软证据应升 static_confirmed，got {normalized['verification_status']}"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
     note = str(normalized.get("verification_note") or "")
     assert "软证据（降阈）" in note, f"中档须标注「软证据（降阈）」，got note={note!r}"
 
@@ -88,7 +88,7 @@ def test_mid_tier_boundary_exactly_at_threshold_upgraded():
     finding = _finding(ai_confidence=0.6)
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
 
 
 # ============ ② 弱档（仅 snippet + 0.65，无 dataflow）→ 仍 needs_context ============
@@ -222,7 +222,7 @@ def test_strong_tier_unchanged_with_all_five_pieces():
     finding = _finding(ai_confidence=0.9, verification_method="sandbox_exec")
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
     assert "软证据（降阈）" not in str(normalized.get("verification_note") or "")
 
 
@@ -253,4 +253,4 @@ def test_mid_tier_whitelisted_type_still_upgraded():
     finding = _finding(vulnerability_type="ssrf", ai_confidence=0.65)
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False

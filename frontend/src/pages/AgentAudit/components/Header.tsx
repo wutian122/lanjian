@@ -4,7 +4,7 @@
  */
 
 import { useState } from "react";
-import { Pause, Play, Download, Loader2, Cpu, Sparkles, Bot, Trash2 } from "lucide-react";
+import { Pause, Play, Download, Loader2, Cpu, Sparkles, Bot, Trash2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   AlertDialog,
@@ -45,6 +45,9 @@ export function Header({
   onNewAudit,
   onDelete,
   onOpenAiPanel,
+  canReAudit,
+  isReAuditing,
+  onReAudit,
 }: HeaderProps) {
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
 
@@ -133,6 +136,28 @@ export function Header({
           <Download className="w-3.5 h-3.5 mr-1.5" />
           导出
         </Button>
+
+        {canReAudit && onReAudit && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onReAudit}
+            disabled={isReAuditing || !canReAudit}
+            className="h-8 px-3 text-xs"
+          >
+            {isReAuditing ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                审计中...
+              </>
+            ) : (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                补充审计
+              </>
+            )}
+          </Button>
+        )}
 
         {onOpenAiPanel && (
           <Button

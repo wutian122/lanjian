@@ -47,7 +47,7 @@ class AgentContract:
 ### 截断防御
 - 最终输出必须以 `{AGENT_HEADER_START}` 开头。
 - 最终输出必须以 `{AGENT_OUTPUT_END}` 结尾。
-- HEADER 中必须包含：覆盖维度、已读文件、已执行搜索、发现数量、仍需补漏方向。
+- HEADER 中建议包含（可选，仅作参考）：覆盖维度、已读文件、已执行搜索、发现数量、仍需补漏方向。
 
 ### 数据转换管道追踪
 - 高危和严重漏洞必须追踪 Source → Transform → Sink。

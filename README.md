@@ -3,7 +3,7 @@
 > **AI 驱动的本地化代码安全审计平台**  —— 项目导入 → 规则审计 → Multi-Agent AI 分析 → Docker 沙箱验证 → 报告导出
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v6.9.1-brightgreen.svg)](https://github.com/wutian122/lanjian/releases)
+[![Version](https://img.shields.io/badge/version-v6.9.2-brightgreen.svg)](https://github.com/wutian122/lanjian/releases)
 [![Docker Hub](https://img.shields.io/badge/docker-hub-2496ED?logo=docker)](https://hub.docker.com/u/wutian449)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
 [![Node 18+](https://img.shields.io/badge/node-18+-green.svg)](https://nodejs.org/)
@@ -34,6 +34,7 @@
 - **崩坏（degenerate）优化**（v6.8.0）：崩坏采集钩子（F1-F4 形态枚举 + 掐断置空前 JSONL 留存独立诊断通道，严禁进 SSE 报告，目录 0700/文件 0600/保留 30 天）；8 类红方反例误杀防护（行级分隔线/缩进/引号字面量/Latin-1 等精确形态豁免，49 例语料 + 变异测试）；检测器硬化（跨轮失明修复、content 盲段反向搜索等价实现、节流 64→24）；验证计数口径统一（`VERIFIED_COUNT_STATUSES` 单一真相谓词 = confirmed+static_confirmed 且 is_verified，前端"动态确认 N·合计 M（含静态）"双标，breakdown 实时聚合）
 - **崩坏重试差异化采样 + 丢失链根治**（v6.9.0）：P11 崩坏（F1-F4 命中）后重试请求注入 `repetition_penalty = 基线 + 0.15×boost`（封顶 +0.45，请求级 extra_params 优先，成功轮归零）——打破同 prompt 确定性再崩的连续簇（P10 spike 实证 59% 崩坏落连续重试簇），rp 定值回 1.1；P12 交卷候选保全（文本协议 submit_findings 终态桥接、0 成功工具步拒绝裸交卷、空卷矛盾门禁纠正轮、error 分支确定性保全 failed_zero_output）+ `_unified_closeout` 四挂点统一收口（失败返回体补 observations/findings/steps，防 completed 伪装）+ 口径硬化（floor 粘滞位可撤销、预扫描排除 docs/CHANGELOG 噪声漏斗、Semgrep 去重键加行号、max_dispatch 抽常量）
 - **验证呈现口径根治**（v6.9.1）：静态证据标记口径统一（模板裸 `STATIC_CONFIRMED` 变体纳入状态引擎识别，静态确认证据不再空转跌 not_reproducible；伪造检测与 static_evidence 解耦，封堵 Simulated+STATIC_CONFIRMED 洗白路径）；软证据兜底分层放宽（强档五项齐 0.75 保持 / 中档类型白名单+snippet+dataflow 阈值 0.6 / 弱档不升，防洗白前置不放松）；沙箱联网开关接线（`resolve_sandbox_network_enabled` 用户配置优先 → env 兜底，四消费点接线；`sandboxNetworkEnabled` 为安全策略键，非超管写入剔除防越权开网）
+- **验证与交付口径根治**（v6.9.2）：覆盖率门禁删除（覆盖率仅作参考、不参与门禁放行/重试调度/评分缩放；0 发现正常完成不再显示 100 分，防呆记 0 分并在 observations 落 `scoring_gap=zero_findings_no_evidence`）；F2/F4 实盘修复（F2 跨行/结构化输出误判修复与真实循环守卫、F4 标点漂移反向重复惩罚、目标源码驱动确定性动态 PoC （`NO_SINK`/`MITIGATION_BLOCKED` 不确认、白名单模板直跑）、压缩保留 findings）；P0 验证防伪造信任边界（`evidence_level` 证据分级入 finding 终态与尝试级；服务端随机 nonce + 派生 `proof_token` 铁证注册表，LLM 自述模板元数据一律剥离；reverify 服务端 provenance 防污染）；前端补充审计按钮并入标题栏同列、缺口文案统一「已完成(有缺口)」、条件确认单列与前提/缓解核查展示；版本统一 6.9.2（backend/frontend/sandbox 三仓库多架构镜像）
 - **实时 SSE 流**：断线重连 + 心跳监控 + Last-Event-ID 语义
 - **暂停/恢复**：任务级 checkpoint + 自动周期检查点
 - **报告导出**：Markdown / PDF / JSON 多格式导出
@@ -124,16 +125,16 @@ docker compose up -d
 #    后端 API 文档: http://localhost:8000/docs
 ```
 
-**镜像版本控制**：`docker-compose.yml` 中的 `image` 显式锁版本（生产已禁用 `:latest` 浮动 tag）。⚠️ **发布锁定漂移提示（2026-10-16）**：代码版本已至 **v6.9.1**（P13 验证呈现口径根治），但三份 compose 仍锁定 backend/frontend **`v6.7.0`**——v6.8.0/v6.9.1 两次发版未同步 compose 锁定（v6.9.0 镜像已重建双架构并双机重部署，提交 06b6ef8；v6.9.1 无部署记录）；**下次发布部署前需先把 compose 锁定同步到目标版本再构建/推送**。sandbox `v6.1.0`（无变更）。上述镜像均为 **多架构镜像**（`linux/amd64` + `linux/arm64`，manifest 已合并），`docker compose pull` 自动匹配宿主机架构，无需手动指定架构。
+**镜像版本控制**：`docker-compose.yml` 中的 `image` 显式锁版本（生产已禁用 `:latest` 浮动 tag）。v6.9.2 统一发布：**backend `v6.9.2`**、**frontend `v6.9.2`**、**sandbox `v6.9.2`**（三份 compose 锁定已同步，历史 v6.7.0 锁定漂移消除）。上述镜像均为 **多架构镜像**（`linux/amd64` + `linux/arm64`，manifest 已合并），`docker compose pull` 自动匹配宿主机架构，无需手动指定架构。
 
 锁定到具体版本：
 
 ```bash
-IMAGE_TAG=v6.9.1 docker compose pull
-IMAGE_TAG=v6.9.1 docker compose up -d
+IMAGE_TAG=v6.9.2 docker compose pull
+IMAGE_TAG=v6.9.2 docker compose up -d
 ```
 
-可选：在部署机根目录建 `.env` 永久锁版本 —— `echo "IMAGE_TAG=v6.9.1" > .env`。
+可选：在部署机根目录建 `.env` 永久锁版本 —— `echo "IMAGE_TAG=v6.9.2" > .env`。
 
 > **镜像说明**：backend / frontend / sandbox 三镜像均发布多架构清单（manifest list）。前端镜像基于 `nginx:1.31.2-alpine`（锁定版本，兼容旧内核如 CentOS 7 / 3.10，避免浮动 tag 重建引入不兼容）。
 

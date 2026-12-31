@@ -1,6 +1,6 @@
 export const taskStatusText = {
   completed: "已完成",
-  completed_with_gaps: "已完成(覆盖率不足)",
+  completed_with_gaps: "已完成(有缺口)",
   running: "运行中",
   failed: "失败",
   pending: "待处理",

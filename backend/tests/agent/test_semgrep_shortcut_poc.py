@@ -17,6 +17,7 @@ is_verified=True，零沙箱证据。改造后：
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -81,7 +82,7 @@ def _run_deterministic_poc(agent: VerificationAgent, finding: dict, tmp_path, so
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(source_text)
 
-    script = script.replace("/workspace/src/", str(src_dir) + "/")
+    script = script.replace("/workspace/src/", src_dir.as_posix() + "/")
     poc_path = tmp_path / f"poc_{finding['vulnerability_type']}.py"
     poc_path.write_text(script)
     proc = subprocess.run(
@@ -117,7 +118,7 @@ def test_hardcoded_secret_semgrep_runs_poc_and_derives_static_confirmed(tmp_path
 
     normalized = agent._normalize_verification_outcome(dict(finding))
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
 
 
 def test_hardcoded_secret_semgrep_poc_no_sink_derives_not_reproducible(tmp_path):
@@ -130,28 +131,37 @@ def test_hardcoded_secret_semgrep_poc_no_sink_derives_not_reproducible(tmp_path)
     assert "NO_SINK" in proc.stdout
 
     normalized = agent._normalize_verification_outcome(dict(finding))
+    # P0：NO_SINK 为静态候选口径（非目标因果攻击执行），不再落 not_reproducible
     assert (
-        normalized["verification_status"] == "not_reproducible"
-    ), f"PoC 证伪（无密钥）应判 not_reproducible，got {normalized['verification_status']}"
+        normalized["verification_status"] == "static_confirmed"
+    ), f"NO_SINK 静态候选应判 static_confirmed，got {normalized['verification_status']}"
     assert normalized["is_verified"] is False
+    assert normalized.get("evidence_level") == "static_candidate"
 
 
 # ============ ② deserialization：同链路 ============
 
 
-def test_deserialization_semgrep_runs_poc_and_derives_static_confirmed(tmp_path):
-    """源码含 pickle.load sink → PoC 输出 VULNERABILITY_STATIC_ONLY → static_confirmed。"""
+def test_deserialization_semgrep_runs_poc_and_derives_dynamic_confirmed(tmp_path):
+    """vfix4：源码含 pickle.load sink → PoC 真实反序列化副作用 → confirmed。"""
     agent = _agent()
     finding = _semgrep_finding("deserialization", file_path="app/loader.py")
-    source = "import pickle\n" "def load_data(payload):\n" "    return pickle.loads(payload)\n"
+    source = (
+        "import pickle\n"
+        "def load_data():\n"
+        "    payload = request.data\n"
+        "    return pickle.loads(payload)\n"
+    )
     proc = _run_deterministic_poc(agent, finding, tmp_path, source)
     assert proc.returncode == 0, f"PoC 应正常退出: {proc.stderr}"
-    assert "VULNERABILITY_STATIC_ONLY" in proc.stdout
+    assert "VULNERABILITY_CONFIRMED:" in proc.stdout
+    assert re.search(r"DESER_POC_[0-9a-f]{32}", proc.stdout), proc.stdout
+    assert "DESER_POC_OK" not in proc.stdout
     assert finding.get("sandbox_attempts")
-    assert finding["sandbox_attempts"][0].get("static_evidence") is True
+    assert finding["sandbox_attempts"][0].get("static_evidence") is False
 
     normalized = agent._normalize_verification_outcome(dict(finding))
-    assert normalized["verification_status"] == "static_confirmed"
+    assert normalized["verification_status"] == "confirmed"
     assert normalized["is_verified"] is True
 
 
@@ -170,9 +180,10 @@ def test_deserialization_semgrep_poc_no_sink_derives_not_reproducible(tmp_path):
 
     normalized = agent._normalize_verification_outcome(dict(finding))
     assert (
-        normalized["verification_status"] == "not_reproducible"
-    ), f"PoC 证伪（无 sink）应判 not_reproducible，got {normalized['verification_status']}"
+        normalized["verification_status"] == "static_confirmed"
+    ), f"NO_SINK 静态候选应判 static_confirmed，got {normalized['verification_status']}"
     assert normalized["is_verified"] is False
+    assert normalized.get("evidence_level") == "static_candidate"
 
 
 # ============ ③ weak_crypto/xxe：无专用模板 → 显式豁免标记 ============
@@ -186,7 +197,7 @@ def test_weak_crypto_semgrep_marked_no_poc_template_and_stays_static_confirmed()
     normalized = agent._normalize_verification_outcome(dict(finding))
     assert normalized["sandbox_skip_reason"] == "no_poc_template"
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
 
 
 def test_xxe_semgrep_marked_no_poc_template_and_stays_static_confirmed():
@@ -196,7 +207,7 @@ def test_xxe_semgrep_marked_no_poc_template_and_stays_static_confirmed():
     normalized = agent._normalize_verification_outcome(dict(finding))
     assert normalized["sandbox_skip_reason"] == "no_poc_template"
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
 
 
 # ============ ④ 非四类 semgrep finding：行为不变（不走短路） ============
@@ -221,7 +232,14 @@ def test_non_shortcut_semgrep_type_with_confirmed_evidence_stays_confirmed():
             {
                 "success": True,
                 "exit_code": 0,
-                "evidence_summary": "VULNERABILITY_CONFIRMED: SQL injection via id parameter",
+                "expected_nonce": "753c2a46a56b00ebd0ce06ed5ebcce10",
+                "proof_token": "SQL_POC_753c2a46a56b00ebd0ce06ed5ebcce10",
+                "template_kind": "target_causal",
+                "nonce_provenance": "server_registered",
+                "evidence_summary": (
+                    "VULNERABILITY_CONFIRMED: SQL injection via id parameter; "
+                    "proof_token=SQL_POC_753c2a46a56b00ebd0ce06ed5ebcce10"
+                ),
                 "target_ref": "app/login.py:10",
             }
         ],
@@ -277,3 +295,8 @@ def test_weak_crypto_semgrep_infra_failure_returns_needs_context():
         normalized["verification_status"] == "needs_context"
     ), f"全 infra_error 应判 needs_context，got {normalized['verification_status']}"
     assert normalized["is_verified"] is False
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("753c2a46a56b00ebd0ce06ed5ebcce10", "SQL_POC_753c2a46a56b00ebd0ce06ed5ebcce10", "target_causal")

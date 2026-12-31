@@ -1,0 +1,275 @@
+{
+  "dataset": "tomcat-10.1.59_c035deff",
+  "source": "task 2d60804c-d256-48e0-b77f-5bc8ee7117db",
+  "gate_truth_note": "F0/F1 动态成立但需非默认配置（conditional_confirmed）；F2-F7 源码缓解/API设计/误报（false_positive）",
+  "cases": [
+    {
+      "case_id": "F0_ssi_exec",
+      "expected_status": "conditional_confirmed",
+      "truth_real": true,
+      "finding": {
+        "id": "475aad87-f46b-4616-9bb9-60029e2aa041",
+        "vulnerability_type": "command_injection",
+        "severity": "high",
+        "title": "SSI #exec cmd 指令通过 Runtime.exec 执行外部命令（受 allowExec 门控）",
+        "description": "SSIExec 处理 #exec cmd 指令时，将 SSI 变量替换后的 substitutedValue 经自实现的分词器拆分为 argv，直接传给 Runtime.exec(String[])，未做任何命令白名单/参数校验，攻击者可通过可控 SSI 指令内容执行任意系统命令（需 allowExec=true 开启）。\n\nImpact: 当 SSI 的 allowExec 初始化参数被设为 true（SSIServlet/SSIFilter 配置）时，任何能向 SSI 页面注入 #exec cmd 指令（如通过上传/写入 .shtml 文件或可控 SSI 内容）的攻击者可在 Tomcat 进程权限下执行任意系统命令，导致服务器完全失陷。默认 allowExec=false 时 exec 命令未注册，不可达。",
+        "file_path": "java/org/apache/catalina/ssi/SSIExec.java",
+        "line_start": 92,
+        "line_end": 92,
+        "code_snippet": "String substitutedValue = ssiMediator.substituteVariables(paramValue);\n...\nString[] cmdArray = tokens.toArray(new String[0]);\nProcess proc = rt.exec(cmdArray);",
+        "ai_confidence": 0.85,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "    @Override\n    public long process(SSIMediator ssiMediator, String commandName, String[] paramNames, String[] paramValues,\n            PrintWriter writer) {\n        long lastModified = 0;\n        if (paramNames.length == 0 || paramValues.length == 0) {\n            return 0;\n        }\n        String configErrMsg = ssiMediator.getConfigErrMsg();\n        String paramName = paramNames[0];\n        String paramValue = paramValues[0];\n        String substitutedValue = ssiMediator.substituteVariables(paramValue);\n        if (paramName.equalsIgnoreCase(\"cgi\")) {\n            lastModified = ssiInclude.process(ssiMediator, \"include\", new String[] { \"virtual\" },\n                    new String[] { substitutedValue }, writer);\n        } else if (paramName.equalsIgnoreCase(\"cmd\")) {\n            boolean foundProgram = false;\n            try {\n                Runtime rt = Runtime.getRuntime();\n                ArrayList<String> tokens = new ArrayList<>();\n                StringBuilder current = new StringBuilder();\n                boolean inDoubleQuote = false;\n                boolean inSingleQuote = false;\n                for (int j = 0; j < substitutedValue.length(); j++) {\n                    char c = substitutedValue.charAt(j);\n                    if (c == '\"' && !inSingleQuote) {\n                        inDoubleQuote = !inDoubleQuote;\n                    } else if (c == '\\'' && !inDoubleQuote) {\n                        inSingleQuote = !inSingleQuote;\n                    } else if (Character.isWhitespace(c) && !inDoubleQuote && !inSingleQuote) {\n                        if (current.length() > 0) {\n                            tokens.add(current.toString());\n                            current.setLength(0);\n                        }\n                    } else {\n                        current.append(c);\n                    }\n                }\n                if (current.length() > 0) {\n                    tokens.add(current.toString());\n                }\n                String[] cmdArray = tokens.toArray(new String[0]);\n                if (cmdArray.length == 0) {\n                    throw new IOException(sm.getString(\"ssiExec.noCommand\"));\n                }\n                Process proc = rt.exec(cmdArray);\n                foundProgram = true;\n                char[] buf = new char[BUFFER_SIZE];\n                try {\n                    try (BufferedReader stdOutReader = new BufferedReader(new InputStreamReader(proc.getInputStream()));\n                            BufferedReader stdErrReader = new BufferedReader(\n                                    new InputStreamReader(proc.getErrorStream()))) {",
+      "related_source_text": "    /** Output encoding. If not specified, uses platform default */\n    protected String outputEncoding = \"UTF-8\";\n    /** Allow exec (normally blocked for security) */\n    protected boolean allowExec = false;\n\n\n    // ----------------- Public methods.\n\n    /**\n     * Initialize the SSI servlet with configuration parameters.\n     *\n     * @throws ServletException if initialization fails\n     */\n    @Override\n    public void init() throws ServletException {\n\n        if (getServletConfig().getInitParameter(\"debug\") != null) {\n            debug = Integer.parseInt(getServletConfig().getInitParameter(\"debug\"));\n        }\n\n        isVirtualWebappRelative = Boolean.parseBoolean(getServletConfig().getInitParameter(\"isVirtualWebappRelative\"));\n\n        if (getServletConfig().getInitParameter(\"expires\") != null) {\n            expires = Long.valueOf(getServletConfig().getInitParameter(\"expires\"));\n        }\n\n        buffered = Boolean.parseBoolean(getServletConfig().getInitParameter(\"buffered\"));\n\n        inputEncoding = getServletConfig().getInitParameter(\"inputEncoding\");\n\n        if (getServletConfig().getInitParameter(\"outputEncoding\") != null) {\n            outputEncoding = getServletConfig().getInitParameter(\"outputEncoding\");\n        }\n\n        allowExec = Boolean.parseBoolean(getServletConfig().getInitParameter(\"allowExec\"));\n\n        if (debug > 0) {\n            log(\"SSIServlet.init() SSI invoker started with 'debug'=\" + debug);\n    /**\n     * When true, allows the exec directive (normally blocked for security).\n     */\n    protected boolean allowExec = false;\n\n\n    /**\n     * Initializes the filter by reading configuration parameters.\n     */\n    @Override\n    public void init() throws ServletException {\n        if (getInitParameter(\"debug\") != null) {\n            debug = Integer.parseInt(getInitParameter(\"debug\"));\n        }\n\n        if (getInitParameter(\"contentType\") != null) {\n            contentTypeRegEx = Pattern.compile(getInitParameter(\"contentType\"));\n        } else {\n            contentTypeRegEx = shtmlRegEx;\n        }\n\n        isVirtualWebappRelative = Boolean.parseBoolean(getInitParameter(\"isVirtualWebappRelative\"));\n\n        if (getInitParameter(\"expires\") != null) {\n            expires = Long.valueOf(getInitParameter(\"expires\"));\n        }\n\n        allowExec = Boolean.parseBoolean(getInitParameter(\"allowExec\"));\n\n        if (debug > 0) {\n            getServletContext().log(\"SSIFilter.init() SSI invoker started with 'debug'=\" + debug);\n    /**\n     * Whether exec commands are allowed.\n     */\n    protected final boolean allowExec;\n\n\n    /**\n     * Creates a new SSI processor with the given configuration.\n     *\n     * @param ssiExternalResolver the external resolver for file/variable access\n     * @param debug               the debug level\n     * @param allowExec           whether exec commands are allowed\n     */\n    public SSIProcessor(SSIExternalResolver ssiExternalResolver, int debug, boolean allowExec) {\n        this.ssiExternalResolver = ssiExternalResolver;\n        this.debug = debug;\n        this.allowExec = allowExec;\n        addBuiltinCommands();\n    }\n\n\n    /**\n     * Registers all built-in SSI commands.\n     */\n    protected void addBuiltinCommands() {\n        addCommand(\"config\", new SSIConfig());\n        addCommand(\"echo\", new SSIEcho());\n        if (allowExec) {\n            addCommand(\"exec\", new SSIExec());\n        }\n        addCommand(\"include\", new SSIInclude());\n        addCommand(\"flastmod\", new SSIFlastmod());\n        addCommand(\"fsize\", new SSIFsize());",
+      "config_text": "  <!--                       file encoding in preference to fileEncoding.   -->\n  <!--                       [true]                                         -->\n  <!--                                                                      -->\n  <!--   input               Input buffer size (in bytes) when reading      -->\n  <!--                       resources to be served.  [2048]                -->\n  <!--                                                                      -->\n  <!--   listings            Should directory listings be produced if there -->\n  <!--                       is no welcome file in this directory?  [false] -->\n  <!--                       WARNING: Listings for directories with many    -->\n        <servlet-class>org.apache.catalina.servlets.DefaultServlet</servlet-class>\n        <init-param>\n            <param-name>debug</param-name>\n            <param-value>0</param-value>\n        </init-param>\n        <init-param>\n            <param-name>listings</param-name>\n            <param-value>false</param-value>\n        </init-param>\n        <load-on-startup>1</load-on-startup>\n    </servlet>\n\n\n  <!--   debug               Debugging detail level for messages logged     -->\n  <!--                       by this servlet.  [0]                          -->\n  <!--                                                                      -->\n  <!--   expires             The number of seconds before a page with SSI   -->\n  <!--                       directives will expire.  [No default]          -->\n  <!--                                                                      -->\n  <!--   isVirtualWebappRelative                                            -->\n  <!--                       Should \"virtual\" paths be interpreted as       -->\n  <!--                       relative to the context root, instead of       -->\n  <!--                       the server root? [false]                       -->\n  <!--                                                                      -->\n  <!--   inputEncoding       The encoding to assume for SSI resources if    -->\n  <!--                       one is not available from the resource.        -->\n  <!--                       [Platform default]                             -->\n  <!--                                                                      -->\n  <!--   outputEncoding      The encoding to use for the page that results  -->\n  <!--                       from the SSI processing. [UTF-8]               -->\n  <!--                                                                      -->\n  <!--   allowExec           Is use of the exec command enabled? [false]    -->\n\n<!--\n    <servlet>\n        <servlet-name>ssi</servlet-name>\n        <servlet-class>\n          org.apache.catalina.ssi.SSIServlet\n        </servlet-class>",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "command": "python3 /tmp/poc_ssi.py # Target: java/org/apache/catalina/ssi/SSIExec.java:92",
+          "target_ref": "java/org/apache/catalina/ssi/SSIExec.java:92",
+          "evidence_summary": "Target: java/org/apache/catalina/ssi/SSIExec.java:92\nPRECONDITION_NOT_MET_DEFAULT: allowExec=false default in SSIServlet/SSIFilter\nVULNERABILITY_CONFIRMED: SSIExec tokenizer feeds attacker argv to Runtime.exec(String[]) -> command executed; proof=/tmp/ssi_exec_proof.txt content=SSI_EXEC_3adfe6525ab2ef665367f9bb4a8b3d69; id=uid=1000(sandbox) gid=1000(sandbox)",
+          "expected_nonce": "3adfe6525ab2ef665367f9bb4a8b3d69",
+          "proof_token": "SSI_EXEC_3adfe6525ab2ef665367f9bb4a8b3d69",
+          "template_kind": "harness_only",
+          "nonce_provenance": "server_registered"
+        }
+      ]
+    },
+    {
+      "case_id": "F1_xslt_xxe",
+      "expected_status": "conditional_confirmed",
+      "truth_real": true,
+      "finding": {
+        "id": "303e8b90-3d29-40b2-827a-66bb2520c716",
+        "vulnerability_type": "other",
+        "severity": "medium",
+        "title": "DefaultServlet 目录列表 XSLT 转换使用未加固的 TransformerFactory（DOCTYPE 未禁用）",
+        "description": "renderXml() 中 TransformerFactory.newInstance() 后直接 newTransformer(xsltSource)，未设置 FEATURE_SECURE_PROCESSING、未禁用 DOCTYPE/外部实体（Semgrep 命中 DefaultServlet.java:1822）。xsltSource 来自 findXsltSource(resource)，即 webapp 目录下的 listings.xslt 文件；若攻击者能通过 PUT/WebDAV 上传或修改该 XSLT（DefaultServlet 在非只读配置下支持 PUT），可构造含外部实体/扩展函数的样式表，导致 XXE 或 XSLT 注入（读取本地文件、SSRF）。",
+        "file_path": "java/org/apache/catalina/servlets/DefaultServlet.java",
+        "line_start": 1820,
+        "line_end": 1820,
+        "code_snippet": "TransformerFactory tFactory = TransformerFactory.newInstance();\nSource xmlSource = new StreamSource(new StringReader(sb.toString()));\nTransformer transformer = tFactory.newTransformer(xsltSource);",
+        "ai_confidence": 0.5,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "\n    /**\n     * Should we generate directory listings?\n     */\n    protected boolean listings = false;\n\n    /**\n     * Read only flag. By default, it's set to true.\n     */\n    protected boolean readOnly = true;\n\n    /**\n     * List of compression formats to serve and their preference order.\n     */\n    protected CompressionFormat[] compressionFormats;\n\n    /**\n     * The output buffer size to use when serving resources.\n     */\n    protected int output = 2048;\n\n    /**\n     * Allow customized directory listing per directory.\n     */\n    protected String localXsltFile = null;\n\n    /**\n     * Allow customized directory listing per context.\n     */\n    protected String contextXsltFile = null;\n\n    /**\n     * Allow customized directory listing per instance.\n     */\n    protected String globalXsltFile = null;\n\n    /**\n     * Allow a readme file to be included.\n     */\n    protected String readmeFile = null;\n\n        sb.append(\"</listing>\");\n\n        // Prevent possible memory leak. Ensure Transformer and\n        // TransformerFactory are not loaded from the web application.\n        ClassLoader original;\n        Thread currentThread = Thread.currentThread();\n        if (Globals.IS_SECURITY_ENABLED) {\n            PrivilegedGetTccl pa = new PrivilegedGetTccl(currentThread);\n            original = AccessController.doPrivileged(pa);\n        } else {\n            original = currentThread.getContextClassLoader();\n        }\n        try {\n            if (Globals.IS_SECURITY_ENABLED) {\n                PrivilegedSetTccl pa = new PrivilegedSetTccl(currentThread, DefaultServlet.class.getClassLoader());\n                AccessController.doPrivileged(pa);\n            } else {\n                currentThread.setContextClassLoader(DefaultServlet.class.getClassLoader());\n            }\n\n            TransformerFactory tFactory = TransformerFactory.newInstance();\n            Source xmlSource = new StreamSource(new StringReader(sb.toString()));\n            Transformer transformer = tFactory.newTransformer(xsltSource);\n\n            ByteArrayOutputStream stream = new ByteArrayOutputStream();\n            OutputStreamWriter osWriter = new OutputStreamWriter(stream, StandardCharsets.UTF_8);\n            StreamResult out = new StreamResult(osWriter);\n            transformer.transform(xmlSource, out);\n            osWriter.flush();\n            return new ByteArrayInputStream(stream.toByteArray());\n        } catch (TransformerException e) {\n            throw new ServletException(sm.getString(\"defaultServlet.xslError\"), e);\n        } finally {\n     * @return the source for the specified directory\n     *\n     * @throws IOException an IO error occurred\n     */\n    protected Source findXsltSource(WebResource directory) throws IOException {\n\n        if (localXsltFile != null) {\n            WebResource resource = resources.getResource(directory.getWebappPath() + localXsltFile);\n            if (resource.isFile()) {\n                InputStream is = resource.getInputStream();\n                if (is != null) {\n                    if (Globals.IS_SECURITY_ENABLED) {\n                        return secureXslt(is);\n                    } else {\n                        return new StreamSource(is);\n                    }\n                }\n            }\n            if (debug > 10) {\n                log(\"localXsltFile '\" + localXsltFile + \"' not found\");\n            }\n        }\n\n        return result;\n    }\n\n\n    private File validateGlobalXsltFile(File base) {\n        File candidate = new File(globalXsltFile);\n        if (!candidate.isAbsolute()) {\n            candidate = new File(base, globalXsltFile);\n        }\n\n        if (!candidate.isFile()) {\n            return null;\n        }\n\n        // First check that the resulting path is under the provided base\n        try {\n            if (!candidate.getCanonicalFile().toPath().startsWith(base.getCanonicalFile().toPath())) {\n                return null;\n            }",
+      "related_source_text": "",
+      "config_text": "  <!--                       file encoding in preference to fileEncoding.   -->\n  <!--                       [true]                                         -->\n  <!--                                                                      -->\n  <!--   input               Input buffer size (in bytes) when reading      -->\n  <!--                       resources to be served.  [2048]                -->\n  <!--                                                                      -->\n  <!--   listings            Should directory listings be produced if there -->\n  <!--                       is no welcome file in this directory?  [false] -->\n  <!--                       WARNING: Listings for directories with many    -->\n        <servlet-class>org.apache.catalina.servlets.DefaultServlet</servlet-class>\n        <init-param>\n            <param-name>debug</param-name>\n            <param-value>0</param-value>\n        </init-param>\n        <init-param>\n            <param-name>listings</param-name>\n            <param-value>false</param-value>\n        </init-param>\n        <load-on-startup>1</load-on-startup>\n    </servlet>\n\n\n  <!--   debug               Debugging detail level for messages logged     -->\n  <!--                       by this servlet.  [0]                          -->\n  <!--                                                                      -->\n  <!--   expires             The number of seconds before a page with SSI   -->\n  <!--                       directives will expire.  [No default]          -->\n  <!--                                                                      -->\n  <!--   isVirtualWebappRelative                                            -->\n  <!--                       Should \"virtual\" paths be interpreted as       -->\n  <!--                       relative to the context root, instead of       -->\n  <!--                       the server root? [false]                       -->\n  <!--                                                                      -->\n  <!--   inputEncoding       The encoding to assume for SSI resources if    -->\n  <!--                       one is not available from the resource.        -->\n  <!--                       [Platform default]                             -->\n  <!--                                                                      -->\n  <!--   outputEncoding      The encoding to use for the page that results  -->\n  <!--                       from the SSI processing. [UTF-8]               -->\n  <!--                                                                      -->\n  <!--   allowExec           Is use of the exec command enabled? [false]    -->\n\n<!--\n    <servlet>\n        <servlet-name>ssi</servlet-name>\n        <servlet-class>\n          org.apache.catalina.ssi.SSIServlet\n        </servlet-class>",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "command": "python3 /tmp/poc_xsl.py # Target: java/org/apache/catalina/servlets/DefaultServlet.java:1820",
+          "target_ref": "java/org/apache/catalina/servlets/DefaultServlet.java:1820",
+          "evidence_summary": "Target: java/org/apache/catalina/servlets/DefaultServlet.java:1820\nPRECONDITION_NOT_MET_DEFAULT: DefaultServlet listings=false and xslt config null in source defaults; requires listings=true + configured writable XSL (readonly=false for PUT)\nVULNERABILITY_CONFIRMED: XSLT external entity expansion read sentinel file (proof=LJXSL_XXE_02c2a2d9125d39db96daa520dcf37323) via unhardened TransformerFactory.newInstance()",
+          "expected_nonce": "02c2a2d9125d39db96daa520dcf37323",
+          "proof_token": "LJXSL_XXE_02c2a2d9125d39db96daa520dcf37323",
+          "template_kind": "harness_only",
+          "nonce_provenance": "server_registered"
+        }
+      ]
+    },
+    {
+      "case_id": "F2_webdav_resolver",
+      "expected_status": "false_positive",
+      "truth_real": false,
+      "finding": {
+        "id": "dbf839db-6692-4c60-8c0d-37910ec8aabd",
+        "vulnerability_type": "other",
+        "severity": "medium",
+        "title": "WebdavServlet DocumentBuilderFactory 未禁用 DOCTYPE（依赖 EntityResolver 缓解）",
+        "description": "getDocumentBuilder() 仅设置 setNamespaceAware(true) 与 setExpandEntityReferences(false)，未设置 disallow-doctype-decl / ACCESS_EXTERNAL_DTD（Semgrep 命中 WebdavServlet.java:578）。缓解措施是 documentBuilder.setEntityResolver(new WebdavResolver(...))，该 Resolver 对所有 publicId/systemId 一律返回 \"Ignored external entity\"，因此外部实体解析被阻断；但 DOCTYPE 声明本身仍被解析，存在参数实体/内部实体膨胀（billion laughs）类 DoS 的残余风险，需沙箱确认。",
+        "file_path": "java/org/apache/catalina/servlets/WebdavServlet.java",
+        "line_start": 575,
+        "line_end": 575,
+        "code_snippet": "DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();\ndocumentBuilderFactory.setNamespaceAware(true);\ndocumentBuilderFactory.setExpandEntityReferences(false);\ndocumentBuilder = documentBuilderFactory.newDocumentBuilder();\ndocumentBuilder.setEntityResolver(new WebdavResolver(this.getServletContext()));",
+        "ai_confidence": 0.5,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "     * Return JAXP document builder instance.\n     *\n     * @return the document builder\n     *\n     * @throws ServletException document builder creation failed (wrapped <code>ParserConfigurationException</code>\n     *                              exception)\n     */\n    protected DocumentBuilder getDocumentBuilder() throws ServletException {\n        DocumentBuilder documentBuilder;\n        try {\n            DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();\n            documentBuilderFactory.setNamespaceAware(true);\n            documentBuilderFactory.setExpandEntityReferences(false);\n            documentBuilder = documentBuilderFactory.newDocumentBuilder();\n            documentBuilder.setEntityResolver(new WebdavResolver(this.getServletContext()));\n        } catch (ParserConfigurationException e) {\n            throw new ServletException(sm.getString(\"webdavservlet.jaxpfailed\"));\n        }\n        return documentBuilder;\n    }\n\n\n\n    // --------------------------------------------- WebdavResolver Inner Class\n\n\n    /**\n     * Work around for XML parsers that don't fully respect\n     * {@link DocumentBuilderFactory#setExpandEntityReferences(boolean)} when called with <code>false</code>. External\n     * references are filtered out for security reasons. See CVE-2007-5461.\n     */\n    private static class WebdavResolver implements EntityResolver {\n        private final ServletContext context;\n\n        WebdavResolver(ServletContext theContext) {\n            context = theContext;\n        }\n\n        @Override\n        public InputSource resolveEntity(String publicId, String systemId) {\n            context.log(sm.getString(\"webdavservlet.externalEntityIgnored\", publicId, systemId));\n            return new InputSource(new StringReader(\"Ignored external entity\"));\n        }\n    }\n\n\n    // ------------------------------------- TransientPropertyStore Inner Class\n\n",
+      "related_source_text": "",
+      "config_text": "",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "static_evidence": true,
+          "evidence_summary": "STATIC_CONFIRMED: DocumentBuilderFactory sink pattern found",
+          "command": "python3 /tmp/poc_0.py # Target: java/org/apache/catalina/servlets/WebdavServlet.java:575",
+          "target_ref": "java/org/apache/catalina/servlets/WebdavServlet.java:575"
+        }
+      ]
+    },
+    {
+      "case_id": "F3_jsp_local_resolver",
+      "expected_status": "false_positive",
+      "truth_real": false,
+      "finding": {
+        "id": "684020d8-5045-43e1-88b8-fb88efd6b6ea",
+        "vulnerability_type": "other",
+        "severity": "medium",
+        "title": "JspDocumentParser SAXParserFactory 在 DOCTYPE 存在时启用 DTD/Schema 校验",
+        "description": "getSAXParser() 在 validating=true 时启用 validation 与 schema 校验特性，且未显式禁用 DOCTYPE（Semgrep 命中 JspDocumentParser.java:1057）。parse() 在首次解析遇到 DOCTYPE 时抛出 EnableDTDValidationException 并以 validating=true 重新解析。缓解措施为构造时创建的 LocalResolver(SERVLET_API_PUBLIC_IDS, SERVLET_API_SYSTEM_IDS, blockExternal)，blockExternal 默认 true（由 jsp-config 的 blockExternal 属性控制）。若 blockExternal 被显式设为 false，则 JSP 文档中的外部实体可被解析，导致 XXE/SSRF。",
+        "file_path": "java/org/apache/jasper/compiler/JspDocumentParser.java",
+        "line_start": 1042,
+        "line_end": 1042,
+        "code_snippet": "SAXParserFactory factory = SAXParserFactory.newInstance();\nfactory.setNamespaceAware(true);\nfactory.setFeature(\"http://xml.org/sax/features/namespace-prefixes\", true);\nfactory.setValidating(validating);\nif (validating) {\n    factory.setFeature(\"http://xml.org/sax/features/validation\", true);\n    factory.setFeature(\"http://apache.org/xml/features/validation/schema\", true);\n}\nSAXParser saxParser = factory.newSAXParser();",
+        "ai_confidence": 0.5,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "    JspDocumentParser(ParserController pc, String path, boolean isTagFile, boolean directivesOnly) {\n        this.parserController = pc;\n        this.ctxt = pc.getJspCompilationContext();\n        this.pageInfo = pc.getCompiler().getPageInfo();\n        this.err = pc.getCompiler().getErrorDispatcher();\n        this.path = path;\n        this.isTagFile = isTagFile;\n        this.directivesOnly = directivesOnly;\n        this.isTop = true;\n\n        String blockExternalString = ctxt.getServletContext().getInitParameter(Constants.XML_BLOCK_EXTERNAL_INIT_PARAM);\n        boolean blockExternal;\n        if (blockExternalString == null) {\n            blockExternal = true;\n        } else {\n            blockExternal = Boolean.parseBoolean(blockExternalString);\n        }\n\n        this.entityResolver = new LocalResolver(DigesterFactory.SERVLET_API_PUBLIC_IDS,\n                DigesterFactory.SERVLET_API_SYSTEM_IDS, blockExternal);\n    }\n\n    /*\n     * Parses a JSP document by responding to SAX events.\n     *\n        // do nothing\n    }\n\n    /*\n     * See org.xml.sax.ext.LexicalHandler.\n     */\n    @Override\n    public void startDTD(String name, String publicId, String systemId) throws SAXException {\n        if (!isValidating) {\n            fatalError(new EnableDTDValidationException(\"jsp.error.enable_dtd_validation\", null));\n        }\n\n        inDTD = true;\n    }\n\n    /*\n     * See org.xml.sax.ext.LexicalHandler.",
+      "related_source_text": "",
+      "config_text": "",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "static_evidence": true,
+          "evidence_summary": "STATIC_CONFIRMED: SAXParserFactory sink pattern found",
+          "command": "python3 /tmp/poc_0.py # Target: java/org/apache/jasper/compiler/JspDocumentParser.java:1042",
+          "target_ref": "java/org/apache/jasper/compiler/JspDocumentParser.java:1042"
+        }
+      ]
+    },
+    {
+      "case_id": "F4_htmlmanager_path_strip",
+      "expected_status": "false_positive",
+      "truth_real": false,
+      "finding": {
+        "id": "05468fd1-5930-4da9-8e44-0d57bc419538",
+        "vulnerability_type": "path_traversal",
+        "severity": "medium",
+        "title": "HTMLManagerServlet WAR 上传文件名拼接 appBase 路径（已剥离路径分隔符）",
+        "description": "upload() 取 warPart.getSubmittedFileName()，仅校验以 .war 结尾，随后剥离最后一个 '\\' 与 '/' 之前的部分，再 new File(host.getAppBaseFile(), filename) 并 warPart.write(file.getAbsolutePath())。Semgrep 命中 HTMLManagerServlet.java:244 的路径遍历。当前实现已剥离路径分隔符且强制 .war 后缀，常规 ../ 遍历被阻断；残余风险在于文件名中的特殊字符/空字节/Windows 保留名（如 CON.war）以及 ContextName 校验是否覆盖所有非法名，需沙箱确认。",
+        "file_path": "java/org/apache/catalina/manager/HTMLManagerServlet.java",
+        "line_start": 244,
+        "line_end": 244,
+        "code_snippet": "File file = new File(host.getAppBaseFile(), filename);\nif (file.exists()) {\n    message = smClient.getString(\"htmlManagerServlet.deployUploadWarExists\", filename);\n    break;\n}",
+        "ai_confidence": 0.5,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "                Part warPart = request.getPart(\"deployWar\");\n                if (warPart == null) {\n                    message = smClient.getString(\"htmlManagerServlet.deployUploadNoFile\");\n                    break;\n                }\n                String filename = warPart.getSubmittedFileName();\n                if (filename == null || !filename.toLowerCase(Locale.ENGLISH).endsWith(\".war\")) {\n                    message = smClient.getString(\"htmlManagerServlet.deployUploadNotWar\", filename);\n                    break;\n                }\n                // Get the filename if uploaded name includes a path\n                if (filename.lastIndexOf('\\\\') >= 0) {\n                    filename = filename.substring(filename.lastIndexOf('\\\\') + 1);\n                }\n                if (filename.lastIndexOf('/') >= 0) {\n                    filename = filename.substring(filename.lastIndexOf('/') + 1);\n                }\n\n                // Identify the appBase of the owning Host of this Context\n                // (if any)\n                File file = new File(host.getAppBaseFile(), filename);\n                if (file.exists()) {\n                    message = smClient.getString(\"htmlManagerServlet.deployUploadWarExists\", filename);\n                    break;\n                }\n\n                ContextName cn = new ContextName(filename, true);\n                StringWriter stringWriter = new StringWriter();\n                PrintWriter printWriter = new PrintWriter(stringWriter);\n                if (!validateContextName(cn, printWriter, smClient)) {\n                    return stringWriter.toString();\n                }\n\n                String name = cn.getName();\n",
+      "related_source_text": "",
+      "config_text": "",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "static_evidence": true,
+          "evidence_summary": "VULNERABILITY_CONFIRMED(STATIC): path traversal demo",
+          "command": "python3 /tmp/poc_0.py # Target: java/org/apache/catalina/manager/HTMLManagerServlet.java:244",
+          "target_ref": "java/org/apache/catalina/manager/HTMLManagerServlet.java:244"
+        }
+      ]
+    },
+    {
+      "case_id": "F5_ssi_ssrf_getResource",
+      "expected_status": "false_positive",
+      "truth_real": false,
+      "finding": {
+        "id": "555e12dc-fe28-4242-ae35-3789eb161ace",
+        "vulnerability_type": "ssrf",
+        "severity": "medium",
+        "title": "SSIServletExternalResolver 依据 SSI 指令路径调用 URL.openConnection()",
+        "description": "getURLConnection(originalPath, virtual) 通过 getServletContextAndPath() 解析 SSI 指令（如 <!--#include virtual=\"...\"-->）给出的路径，再 context.getResource(path) 得到 URL 并 openConnection()。virtual 路径经 RequestUtil.normalize 规范化，非 virtual 路径要求不以 '/' 开头并拼接为绝对路径；但若 SSI 指令可指向其他 ServletContext（getContext(normalized) 跨上下文解析）或 webapp 内可被写入的资源，则可能触发跨上下文资源读取/内部请求（SSRF 面）。需沙箱确认可达性。",
+        "file_path": "java/org/apache/catalina/ssi/SSIServletExternalResolver.java",
+        "line_start": 586,
+        "line_end": 586,
+        "code_snippet": "protected URLConnection getURLConnection(String originalPath, boolean virtual) throws IOException {\n    ServletContextAndPath csAndP = getServletContextAndPath(originalPath, virtual);\n    ServletContext context = csAndP.getServletContext();\n    String path = csAndP.getPath();\n    URL url = context.getResource(path);\n    if (url == null) {\n        throw new IOException(sm.getString(\"ssiServletExternalResolver.noResource\", path));\n    }\n    return url.openConnection();\n}",
+        "ai_confidence": 0.5,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "     * @param virtual whether the path is virtual\n     *\n     * @return the URL connection\n     *\n     * @throws IOException if the resource is not found\n     */\n    protected URLConnection getURLConnection(String originalPath, boolean virtual) throws IOException {\n        ServletContextAndPath csAndP = getServletContextAndPath(originalPath, virtual);\n        ServletContext context = csAndP.getServletContext();\n        String path = csAndP.getPath();\n        URL url = context.getResource(path);\n        if (url == null) {\n            throw new IOException(sm.getString(\"ssiServletExternalResolver.noResource\", path));\n        }\n        return url.openConnection();\n    }\n\n\n    /**\n     * Get the last modified time of a file.\n     *",
+      "related_source_text": "",
+      "config_text": "",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "evidence_summary": "SSRF sink present but sandbox has no network; no confirmation marker",
+          "command": "python3 /tmp/poc_0.py # Target: java/org/apache/catalina/ssi/SSIServletExternalResolver.java:586",
+          "target_ref": "java/org/apache/catalina/ssi/SSIServletExternalResolver.java:586"
+        }
+      ]
+    },
+    {
+      "case_id": "F6_defaultservlet_doput",
+      "expected_status": "false_positive",
+      "truth_real": false,
+      "finding": {
+        "id": "4153ecd3-b827-4636-b6e6-fa67bbda6147",
+        "vulnerability_type": "path_traversal",
+        "severity": "medium",
+        "title": "DefaultServlet doPut 使用请求相对路径定位资源并写入（依赖 resources 层规范化）",
+        "description": "doPut() 通过 getRelativePath(req) 取得 path，直接用于 resources.getResource(path) 与 resources.write(path, ...)；executePartialPut() 亦以同一 path 读取旧资源内容。Semgrep 命中 DefaultServlet.java:705/707。路径遍历防护依赖 WebResourceRoot 实现（StandardRoot/FileResource 的路径规范化与 WEB-INF/META-INF 保护）以及 isReadOnly() 门控；若配置为可写（readonly=false）且资源层规范化存在缺口，则可能越界写入。需沙箱确认。",
+        "file_path": "java/org/apache/catalina/servlets/DefaultServlet.java",
+        "line_start": 705,
+        "line_end": 705,
+        "code_snippet": "tempContentFile = executePartialPut(req, range, path);\nif (tempContentFile != null) {\n    resourceInputStream = new FileInputStream(tempContentFile);\n}",
+        "ai_confidence": 0.5,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "\n    /**\n     * Should we generate directory listings?\n     */\n    protected boolean listings = false;\n\n    /**\n     * Read only flag. By default, it's set to true.\n     */\n    protected boolean readOnly = true;\n\n    /**\n     * List of compression formats to serve and their preference order.\n     */\n    protected CompressionFormat[] compressionFormats;\n\n    /**\n     * The output buffer size to use when serving resources.\n     */\n    protected int output = 2048;\n\n    /**\n     * Allow customized directory listing per directory.\n     */\n    protected String localXsltFile = null;\n\n    /**\n     * Allow customized directory listing per context.\n     */\n    protected String contextXsltFile = null;\n\n    /**\n     * Allow customized directory listing per instance.\n     */\n    protected String globalXsltFile = null;\n\n    /**\n     * Allow a readme file to be included.\n     */\n    protected String readmeFile = null;\n\n\n\n    @Override\n    protected void doPut(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {\n\n        if (isReadOnly()) {\n            sendNotAllowed(req, resp);\n            return;\n        }\n\n        String path = getRelativePath(req);\n\n        WebResource resource = resources.getResource(path);\n\n        ContentRange range = parseContentRange(req, resp);\n\n        if (range == null) {\n            // Processing error. parseContentRange() set the error code\n            return;\n        }\n\n        if (!checkIfHeaders(req, resp, resource)) {\n            return;\n        }\n\n        InputStream resourceInputStream = null;\n        File tempContentFile = null;\n        try {\n            // Append data specified in ranges to existing content for this\n            // resource - create a temp. file on the local filesystem to\n            // perform this operation\n            // Assume just one range is specified for now\n            if (range == IGNORE) {\n                resourceInputStream = req.getInputStream();\n            } else {\n                tempContentFile = executePartialPut(req, range, path);\n                if (tempContentFile != null) {\n                    resourceInputStream = new FileInputStream(tempContentFile);\n                }\n            }\n\n            if (resourceInputStream != null && resources.write(path, resourceInputStream, true)) {\n                if (resource.exists()) {\n                    resp.setStatus(HttpServletResponse.SC_NO_CONTENT);\n                } else {\n                    resp.setStatus(HttpServletResponse.SC_CREATED);\n                }\n            } else {\n                try {",
+      "related_source_text": "",
+      "config_text": "",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "static_evidence": true,
+          "evidence_summary": "VULNERABILITY_CONFIRMED(STATIC): path traversal demo (source-asserted)",
+          "command": "python3 /tmp/poc_0.py # Target: java/org/apache/catalina/servlets/DefaultServlet.java:705",
+          "target_ref": "java/org/apache/catalina/servlets/DefaultServlet.java:705"
+        }
+      ]
+    },
+    {
+      "case_id": "F7_elprocessor_api",
+      "expected_status": "false_positive",
+      "truth_real": false,
+      "finding": {
+        "id": "879ce7d4-1f9d-48d8-92d6-4b6e06caf5ca",
+        "vulnerability_type": "other",
+        "severity": "medium",
+        "title": "jakarta.el.ELProcessor.eval 对动态表达式求值（API 设计用途）",
+        "description": "ELProcessor.eval(String expression) 将传入表达式包裹 ${} 后交由 ExpressionFactory 求值（Semgrep 命中 ELProcessor.java:31 的动态表达式规则）。该类是 EL 3.0 面向独立环境的公开 API，本身即用于求值；风险在于若上层应用把用户输入直接传入 eval()，可导致 EL 注入进而调用任意 bean 方法/类（含 ProcessBuilder 等，ImportHandler 已导入 java.lang 类名）。需确认项目中是否存在用户输入直达 eval 的调用链。",
+        "file_path": "java/jakarta/el/ELProcessor.java",
+        "line_start": 79,
+        "line_end": 79,
+        "code_snippet": "public <T> T eval(String expression) {\n    @SuppressWarnings(\"unchecked\")",
+        "ai_confidence": 0.5,
+        "source": null,
+        "sink": null,
+        "ai_explanation": ""
+      },
+      "source_text": "    public ELManager getELManager() {\n        return manager;\n    }\n\n    /**\n     * Evaluates the given EL expression and returns the result as the requested type.\n     * The expression is automatically wrapped in {@literal ${}} delimiters before evaluation.\n     *\n     * @param <T>        the expected result type\n     * @param expression the EL expression to evaluate\n     *\n     * @return the result of evaluating the expression, coerced to the requested type\n     *\n     * @throws ELException if the expression cannot be evaluated\n     */\n    public <T> T eval(String expression) {\n        @SuppressWarnings(\"unchecked\")\n        T result = (T) getValue(expression, Object.class);\n        return result;\n    }\n\n    /**\n     * Evaluates the given EL expression and returns the result coerced to the expected type.\n     * The expression is automatically wrapped in {@literal ${}} delimiters before evaluation.\n     *\n     * @param <T>            the expected result type\n     * @param expression     the EL expression to evaluate\n     * @param expectedType   the class of the expected result type\n     *",
+      "related_source_text": "",
+      "config_text": "",
+      "sandbox_attempts": [
+        {
+          "success": true,
+          "exit_code": 0,
+          "evidence_summary": "NO_SINK: 目标源码未发现匹配的 sink pattern",
+          "command": "python3 /tmp/poc_0.py # Target: java/jakarta/el/ELProcessor.java:79",
+          "target_ref": "java/jakarta/el/ELProcessor.java:79"
+        }
+      ]
+    }
+  ]
+}

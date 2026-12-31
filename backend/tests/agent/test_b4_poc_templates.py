@@ -1,6 +1,7 @@
 """B4 PoC 模板增强测试（T4.1-T4.5）。
 
-验证 _gen_sandbox_command 为认证缺失/多租户隔离/IDOR 生成正确的动态 PoC，
+vfix4：认证缺失/多租户隔离/IDOR 无目标源码数据流因果，仅输出
+STATIC_CANDIDATE_ONLY 候选，不再伪造动态确认；
 SSRF 模板增强 + bridge 不可用降级，以及 mock 服务自清理约束。
 """
 from app.services.agent.agents.verification import VerificationAgent
@@ -20,8 +21,9 @@ def test_poc_template_auth_missing():
     # 必须起本地 mock 服务（loopback，无需 bridge）
     assert "http.server" in cmd or "HTTPServer" in cmd or "http.server" in cmd
     assert "127.0.0.1" in cmd or "localhost" in cmd
-    # 必须发无凭证请求断言能读数据
-    assert "VULNERABILITY_CONFIRMED" in cmd
+    # vfix4：loopback mock 与目标源码无数据流因果，仅候选不确认
+    assert "STATIC_CANDIDATE_ONLY" in cmd
+    assert "VULNERABILITY_CONFIRMED" not in cmd
     # loopback 不需要 network_enabled
     assert matched["input"].get("network_enabled", False) is False
 
@@ -33,8 +35,9 @@ def test_poc_template_tenant_isolation():
     cmd = matched["input"]["command"]
     assert "http.server" in cmd or "HTTPServer" in cmd
     assert "127.0.0.1" in cmd or "localhost" in cmd
-    # 必须模拟多租户数据并断言越权读取
-    assert "VULNERABILITY_CONFIRMED" in cmd
+    # vfix4：仅候选不确认
+    assert "STATIC_CANDIDATE_ONLY" in cmd
+    assert "VULNERABILITY_CONFIRMED" not in cmd
     assert matched["input"].get("network_enabled", False) is False
 
 
@@ -45,37 +48,42 @@ def test_poc_template_idor():
     cmd = matched["input"]["command"]
     assert "http.server" in cmd or "HTTPServer" in cmd
     assert "127.0.0.1" in cmd or "localhost" in cmd
-    # 必须断言越权 ID 能访问他人资源
-    assert "VULNERABILITY_CONFIRMED" in cmd
+    # vfix4：仅候选不确认
+    assert "STATIC_CANDIDATE_ONLY" in cmd
+    assert "VULNERABILITY_CONFIRMED" not in cmd
     assert matched["input"].get("network_enabled", False) is False
 
 
 def test_poc_template_ssrf():
-    """T4.4: SSRF 模板增强——需 network_enabled + bridge，实际请求云元数据。"""
+    """T4.4: SSRF 模板仅源码门控 + 候选输出；不发任何 HTTP 请求，无需 bridge/network。"""
     matched = _gen("ssrf", "SSRF to cloud metadata")
     assert matched is not None
     cmd = matched["input"]["command"]
     # 增强后必须检查源码是否对用户 URL 做过滤
     assert "filter" in cmd.lower() or "validate" in cmd.lower() or "解析" in cmd
-    # 必须实际请求云元数据地址
+    # 候选口径保留元数据地址说明，但不得输出确认分支/注释字面量
     assert "169.254.169.254" in cmd
-    assert "VULNERABILITY_CONFIRMED" in cmd
-    # SSRF 需要联网
-    assert matched["input"].get("network_enabled") is True
+    assert "STATIC_CANDIDATE_ONLY" in cmd
+    assert "print('VULNERABILITY_CONFIRMED:" not in cmd
+    assert "print(f'VULNERABILITY_CONFIRMED:" not in cmd
+    assert "VULNERABILITY_CONFIRMED" not in cmd
+    # SSRF 不再发 HTTP 请求，无需网络 bridge
+    assert matched["input"].get("network_enabled", False) is False
 
 
 def test_ssrf_degraded_when_bridge_unavailable():
-    """T4.4: bridge 不可用时 SSRF 降级为内网地址解析探测模拟。
+    """S4: bridge 不可用时 SSRF 不得降级为静态确认。
 
-    降级路径：检查 URL 解析逻辑，不强求真实联网，标 static_confirmed。
-    验证 _gen_sandbox_command 在 network_enabled=False 降级场景下
-    仍生成有效命令（含 static 断言）。
+    模板必须不存在 STATIC_CONFIRMED / 降级静态确认分支；
+    无法因果执行目标源码时只输出 STATIC_CANDIDATE_ONLY 候选。
     """
     matched = _gen("ssrf", "SSRF degraded")
     assert matched is not None
     cmd = matched["input"]["command"]
-    # 增强模板必须含降级分支：bridge 不可用时走静态断言
-    assert "static" in cmd.lower() or "STATIC_CONFIRMED" in cmd or "降级" in cmd or "degraded" in cmd.lower()
+    assert "STATIC_CANDIDATE_ONLY" in cmd
+    assert "STATIC_CONFIRMED" not in cmd
+    assert "static_confirmed" not in cmd.lower()
+    assert "降级静态确认" not in cmd
 
 
 def test_poc_mock_self_cleanup():

@@ -1442,6 +1442,9 @@ function AgentAuditPageContent() {
         onNewAudit={() => setShowCreateDialog(true)}
         onDelete={handleDelete}
         onOpenAiPanel={() => setShowAiPanel(true)}
+        canReAudit={canReAudit}
+        isReAuditing={isReAuditing}
+        onReAudit={handleReAudit}
       />
 
       {/* Main content */}
@@ -1514,18 +1517,13 @@ function AgentAuditPageContent() {
         )}
 
         {canReAudit && (
-          <div className="absolute top-0 left-0 right-0 z-10 bg-blue-50 border-b border-blue-200 px-4 py-2 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <AlertCircle className={cn("w-4 h-4", llmHealthDegraded ? "text-orange-600" : "text-blue-600")} />
-              <span className="text-sm text-blue-700">
-                {llmHealthDegraded
-                  ? "任务已完成但存在未验证的漏洞，可补充审计；且 LLM 输出质量异常（截断/空响应占比过高），本轮结论可能不完整。"
-                  : "任务已完成但存在未验证的漏洞，可补充审计。"}
-              </span>
-            </div>
-            <Button size="sm" onClick={handleReAudit} disabled={isReAuditing || !canReAudit}>
-              {isReAuditing ? "审计中..." : "补充审计"}
-            </Button>
+          <div className="absolute top-0 left-0 right-0 z-10 bg-blue-50 border-b border-blue-200 px-4 py-2 flex items-center gap-2">
+            <AlertCircle className={cn("w-4 h-4", llmHealthDegraded ? "text-orange-600" : "text-blue-600")} />
+            <span className="text-sm text-blue-700">
+              {llmHealthDegraded
+                ? "任务已完成但存在未验证的漏洞，可补充审计；且 LLM 输出质量异常（截断/空响应占比过高），本轮结论可能不完整。"
+                : "任务已完成但存在未验证的漏洞，可补充审计。"}
+            </span>
           </div>
         )}
 

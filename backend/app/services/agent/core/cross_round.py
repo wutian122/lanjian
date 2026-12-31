@@ -36,13 +36,13 @@ class CrossRoundContext:
 
     def to_prompt(self) -> str:
         """生成注入到 R2 Agent prompt 的文本"""
-        lines = ["## 跨轮传递上下文（R1 产出，R2 必须遵循）\n"]
+        lines = ["## 跨轮传递上下文（R1 产出，R2 可参考）\n"]
 
         lines.append("### 已覆盖维度")
         for dim, status in self.covered.items():
             lines.append(f"- {self._sanitize(dim)}: {self._sanitize(status)}")
 
-        lines.append("\n### 未覆盖维度（R2 必须补充）")
+        lines.append("\n### 未覆盖维度（建议补充，仅作参考）")
         for gap in self.gaps:
             lines.append(f"- {self._sanitize(gap)}")
 
