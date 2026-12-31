@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_serializer
+from pydantic import BaseModel, Field, field_serializer, model_validator
 from sqlalchemy import case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -39,6 +39,7 @@ from app.models.agent_task import (
     AgentTaskPhase,
     AgentTaskStatus,
     FindingStatus,
+    VerificationStatus,
     VulnerabilitySeverity,
 )
 from app.models.project import Project
@@ -252,11 +253,12 @@ class AgentTaskResponse(BaseModel):
     # 发现统计（兼容两种命名）
     findings_count: int = 0
     total_findings: int = 0  # 兼容字段
-    verified_count: int = 0
-    static_confirmed_count: int = 0  # 代码推理确认数（未动态复现）
+    verified_count: int = 0  # 默认配置可达的动态 confirmed
+    conditional_confirmed_count: int = 0  # 条件型（非默认配置才可达）动态确认
+    static_confirmed_count: int = 0  # 静态候选数（未动态确认，不计 verified_count）
     verified_findings: int = 0  # 兼容字段
     false_positive_count: int = 0
-    # Q1: 验证状态分布（confirmed/not_reproducible/needs_context/false_positive）
+    # 验证状态分布（confirmed/conditional_confirmed/static_confirmed/...）
     verification_status_breakdown: dict | None = None
 
     # 严重程度统计
@@ -352,6 +354,37 @@ class AgentEventResponse(BaseModel):
     }
 
 
+def _finding_field(finding: Any, name: str, default: Any = None) -> Any:
+    """统一读取 dict / ORM / 单测替身对象上的字段。"""
+    if isinstance(finding, dict):
+        return finding.get(name, default)
+    return getattr(finding, name, default)
+
+
+def _finding_evidence_level(finding: Any) -> str | None:
+    """证据分级（verification_result["evidence_level"]）；存在即输出，无则 None。"""
+    vr = _finding_field(finding, "verification_result")
+    if isinstance(vr, dict):
+        level = vr.get("evidence_level")
+        if level is not None and str(level).strip():
+            return str(level)
+    top = _finding_field(finding, "evidence_level")
+    if top is not None and str(top).strip():
+        return str(top)
+    return None
+
+
+def _finding_poc_generated(finding: Any) -> bool:
+    """有 PoC 代码（poc_code 非空）——有 PoC ≠ 动态已验证。"""
+    return bool(str(_finding_field(finding, "poc_code") or "").strip())
+
+
+def _finding_dynamic_verified(finding: Any) -> bool:
+    """动态已验证：verification_status ∈ {confirmed, conditional_confirmed}。"""
+    status = str(_finding_field(finding, "verification_status") or "").strip().lower()
+    return status in ("confirmed", "conditional_confirmed")
+
+
 class AgentFindingResponse(BaseModel):
     """Agent 发现响应"""
     id: str
@@ -376,12 +409,31 @@ class AgentFindingResponse(BaseModel):
     verification_status: str | None = None
     verification_result: dict | None = None
     verification_method: str | None = None
+    # evidence_level（字符串分级）：存在即输出（verification_result JSON 落库），无则 null
+    evidence_level: str | None = None
+    # 区分「有 PoC 代码」与「动态已验证」，避免有 PoC = 已验证的误导
+    poc_generated: bool = False
+    dynamic_verified: bool = False
 
     created_at: datetime
 
     @field_serializer("created_at", when_used="json")
     def _ser_finding_time(self, dt: datetime) -> str:
         return serialize_cst(dt) or ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_evidence_fields(cls, data: Any) -> Any:
+        """dict 输入时从 verification_result/poc_code/verification_status 补齐派生字段。"""
+        if isinstance(data, dict):
+            data = dict(data)
+            if data.get("evidence_level") is None:
+                data["evidence_level"] = _finding_evidence_level(data)
+            if "poc_generated" not in data:
+                data["poc_generated"] = _finding_poc_generated(data)
+            if "dynamic_verified" not in data:
+                data["dynamic_verified"] = _finding_dynamic_verified(data)
+        return data
 
     model_config = {
         "from_attributes": True,
@@ -1393,9 +1445,8 @@ async def _execute_agent_task(task_id: str, resume_checkpoint_id: str | None = N
                 task.analyzed_files = task.total_files  # Agent 扫描了所有符合条件的文件
 
                 # D1/D2/D3: 计数器从已落库的 AgentFinding 重查，保证与 findings 表一致。
-                # 旧逻辑遍历含幻觉 finding 的原始列表做 += 累加，导致统计虚高；
-                # P10-T4：verified_count = is_verified=True 且状态 in
-                # (confirmed, static_confirmed)，与报告/前端同口径。
+                # 2026-12-30：verified_count = is_verified=True 且 status==confirmed；
+                # conditional 单列（API breakdown）；static 候选不计入。
                 await _recalc_task_counters_from_db(db, task, task_id)
 
                 # LLM 健康度（2026-09-29 层 5b）：统计任务全程 LLM 输出质量剖面，
@@ -1435,6 +1486,14 @@ async def _execute_agent_task(task_id: str, resume_checkpoint_id: str | None = N
                     saved_count=saved_count,
                     gaps=scoring_gaps,
                 )
+                # 2026-12-31 零发现评分防呆留痕：observations 记录 scoring_gap/note，
+                # 前端/报告可解释"为什么 0 分而不是 100"（真实缺口仍按 gaps=None）。
+                if not saved_for_scoring:
+                    _obs_list = list(task.observations or [])
+                    _obs_list.append(
+                        _build_zero_finding_scoring_guard_observation(gaps=scoring_gaps)
+                    )
+                    task.observations = _obs_list
                 # 🔥 注意: progress_percentage 是计算属性，不需要手动设置
                 # 当 status = COMPLETED 时会自动返回 100.0
 
@@ -2382,7 +2441,7 @@ async def _save_findings(
 
             # 🔥 Handle verification status
             is_verified = finding.get("is_verified", False)
-            if finding.get("verdict") == "confirmed":
+            if finding.get("verdict") in ("confirmed", "conditional_confirmed"):
                 is_verified = True
 
             # 🔥 Handle PoC information
@@ -2414,7 +2473,22 @@ async def _save_findings(
                 # sandbox-verification-hard-gate Task 11: finding 来源持久化
                 # （semgrep_fallback=静态扫描兜底候选，报告/前端据此与人工级发现区分）
                 "source": finding.get("source"),
+                # 2026-12-30 自动验证：确定性前提/缓解门结果（无独立列，随 JSON 落库）
+                "precondition_gate": finding.get("precondition_gate"),
             }
+            # evidence_level（verification 引擎字符串分级，无独立列）：兼容
+            # finding 顶层 evidence_level 与引擎已构造的 verification_result 字典，
+            # 统一写入 verification_result JSON（不改 DB schema）。
+            _engine_vr = finding.get("verification_result")
+            _evidence_level = finding.get("evidence_level")
+            if isinstance(_engine_vr, dict):
+                if _evidence_level is None:
+                    _evidence_level = _engine_vr.get("evidence_level")
+                for _ek, _ev in _engine_vr.items():
+                    if _ev is not None and _ek not in vr:
+                        vr[_ek] = _ev
+            if _evidence_level is not None and str(_evidence_level).strip():
+                vr["evidence_level"] = str(_evidence_level)
             vr = {k: v for k, v in vr.items() if v is not None}
             if vr:
                 verification_result = vr
@@ -2423,6 +2497,8 @@ async def _save_findings(
             raw_vstatus = str(finding.get('verification_status') or finding.get('verdict') or 'needs_context').lower().strip()
             if raw_vstatus in ('confirmed', 'verified', 'true_positive'):
                 db_verification_status = 'confirmed'
+            elif raw_vstatus == 'conditional_confirmed':
+                db_verification_status = 'conditional_confirmed'
             elif raw_vstatus == 'static_confirmed':
                 db_verification_status = 'static_confirmed'
             elif raw_vstatus == 'false_positive':
@@ -2515,7 +2591,7 @@ def _build_filtered_finding_observation(finding: dict, *, reason: str) -> dict |
     非确认态（needs_context 等）被过滤属正常质量门，不专门留痕。
     """
     status = str(finding.get("verification_status") or "")
-    if status not in ("confirmed", "static_confirmed"):
+    if status not in ("confirmed", "conditional_confirmed", "static_confirmed"):
         return None
     return {
         "gate": "filtered_confirmed_finding",
@@ -2598,6 +2674,28 @@ async def _compute_llm_health(db: AsyncSession, task_id: str) -> dict:
     }
 
 
+# 零发现评分防呆说明（2026-12-31）：0 findings 正常完成不得显示 100 分，
+# 评分为 0.0 并在 task.observations 落该说明（scoring_gap=zero_findings）。
+ZERO_FINDING_SCORE_GUARD_NOTE = "零发现，无可评证据，防呆记 0"
+ZERO_FINDING_SCORE_GAP = "zero_findings_no_evidence"
+
+
+def _build_zero_finding_scoring_guard_observation(
+    *, gaps: bool = False, now: datetime | None = None
+) -> dict:
+    """零发现评分防呆留痕（随 task.observations 下发，解释 0 分/None 的口径）。"""
+    return {
+        "gate": "scoring_zero_findings_guard",
+        "scoring_gap": ZERO_FINDING_SCORE_GAP,
+        "note": (
+            "零发现且审计未完整收口，评分记 null（无法评分）"
+            if gaps
+            else ZERO_FINDING_SCORE_GUARD_NOTE
+        ),
+        "time": serialize_cst(now or datetime.now(UTC)),
+    }
+
+
 def _calculate_security_score(
     findings: list[dict], *, gaps: bool = False
 ) -> float | None:
@@ -2605,10 +2703,12 @@ def _calculate_security_score(
 
     2026-09-29 层 5a：无 findings 且任务以 completed_with_gaps 收口（审计
     未完整——LLM 空响应/覆盖不足等）时返回 None（"无法评分"），拒绝把
-    "审计没跑通"呈现为"项目非常安全"的满分。正常完成且确实无发现维持 100。
+    "审计没跑通"呈现为"项目非常安全"的满分。
+    2026-12-31 零发现防呆：正常完成但 findings 为 0 同样不得显示 100——
+    零发现意味着"无可评证据"，返回 0.0 并在 observations 记防呆标识。
     """
     if not findings:
-        return None if gaps else 100.0
+        return None if gaps else 0.0
 
     # 基于发现的严重程度计算扣分
     deductions = {
@@ -2636,11 +2736,10 @@ async def _recalc_task_counters_from_db(db: AsyncSession, task: AgentTask, task_
     - D1: 严重度计数器（critical/high/medium/low_count）改为 DB GROUP BY severity 重查，
           替代遍历含幻觉 finding 的原始列表做 += 累加（旧逻辑无归零、含被过滤的幻觉 finding）。
     - D2: files_with_findings 改为 COUNT(DISTINCT file_path) WHERE file_path IS NOT NULL。
-    - D3: verified_count 仅统计 is_verified=True 的 finding。
-      P10-T4（2026-10-09）口径演进：状态谓词由仅 confirmed 扩展为
-      verification_status in (confirmed, static_confirmed)，与报告
-      sum(is_verified) 对齐；P9-8 证据前置已防 static_confirmed 洗白，
-      采信口径安全。not_reproducible/false_positive/needs_context 仍排除。
+    - D3: verified_count 仅统计 is_verified=True 的「默认配置可达动态 confirmed」。
+      2026-12-30 自动验证口径：由 confirmed+static 改为仅 confirmed；
+      conditional_confirmed 单列（不含 static）；static_confirmed 降为候选不计入；
+      not_reproducible/false_positive/needs_context 仍排除。
 
     必须在 _save_findings 落库 commit 之后调用，否则查不到数据。
     """
@@ -2678,10 +2777,8 @@ async def _recalc_task_counters_from_db(db: AsyncSession, task: AgentTask, task_
     )
     task.files_with_findings = (await db.execute(files_stmt)).scalar() or 0
 
-    # D3 / P10-T4: verified_count 合计 - is_verified=True 且
-    #      verification_status in (confirmed, static_confirmed)；
-    #      _save_findings 已把 verified/true_positive 映射为 confirmed。
-    #      与报告 sum(is_verified)、前端合计（含静态）同口径。
+    # D3（2026-12-30）：verified_count = is_verified=True 且 status==confirmed
+    #      （默认配置可达动态确认）；conditional_confirmed 单列；static 候选不计。
     from app.models.agent_task import VERIFIED_COUNT_STATUSES, VerificationStatus
     verified_stmt = select(func.count()).where(
         AgentFinding.task_id == task_id,
@@ -2690,11 +2787,9 @@ async def _recalc_task_counters_from_db(db: AsyncSession, task: AgentTask, task_
     )
     task.verified_count = (await db.execute(verified_stmt)).scalar() or 0
 
-    # D3b: static_confirmed_count - verified_count 合计中的代码推理确认子集
-    #      （未动态复现；前端据此双标「动态确认 / 合计（含静态）」）
+    # D3b: static_confirmed_count = 静态候选数（is_verified=False 也计入候选栏）
     static_stmt = select(func.count()).where(
         AgentFinding.task_id == task_id,
-        AgentFinding.is_verified == True,  # noqa: E712
         AgentFinding.verification_status == VerificationStatus.STATIC_CONFIRMED,
     )
     task.static_confirmed_count = (await db.execute(static_stmt)).scalar() or 0
@@ -2708,12 +2803,11 @@ async def _recalc_task_counters_from_db(db: AsyncSession, task: AgentTask, task_
 
 
 async def _get_verification_status_breakdown(db: AsyncSession, task_id: str) -> dict:
-    """Q1: 聚合任务下 AgentFinding 的 verification_status 分布。
+    """聚合任务下 AgentFinding 的 verification_status 分布。
 
-    返回 {confirmed, static_confirmed, not_reproducible, needs_context,
-    false_positive} 五类计数。用于前端展示完整验证状态分布。
-    P10-T4：本聚合为详情接口实时计算，历史任务徽标随新口径回溯生效——
-    前端合计（含静态）= confirmed + static_confirmed。
+    返回 {confirmed, conditional_confirmed, static_confirmed, not_reproducible,
+    needs_context, false_positive} 六类计数。详情接口实时聚合，历史任务随新口径
+    回溯生效。2026-12-30：conditional_confirmed 单列；static_confirmed 仅候选。
     """
     from sqlalchemy import func, select
 
@@ -2721,6 +2815,7 @@ async def _get_verification_status_breakdown(db: AsyncSession, task_id: str) -> 
 
     breakdown = {
         "confirmed": 0,
+        "conditional_confirmed": 0,
         "static_confirmed": 0,
         "not_reproducible": 0,
         "needs_context": 0,
@@ -2752,13 +2847,16 @@ def _calculate_quality_score(
     - 误报率（30%）：1 - false_positive / findings_count
     - 平均置信度（30%）：finding 的 ai_confidence 均值
     无 finding 时：gaps=True（审计未完整收口）返回 None（无法评分）；
-    正常完成返回 100.0（无问题即满分）。
+    正常完成（gaps=False）但零发现属"零发现，无可评证据"——防呆记 0.0，
+    不得显示 100 分（"没发现"不能等同于"质量满分"）。
+
+    覆盖率仅作参考，不参与评分缩放（质量分三因子：验证覆盖率/误报率/平均置信度）。
 
     注意：findings_count 须用落库数（saved_count），与 verified_count 同口径，
     避免原始 findings 列表含幻觉 finding 导致分母虚大、质量分被压低。
     """
     if not findings:
-        return None if gaps else 100.0
+        return None if gaps else 0.0
 
     # P4-fix: 分母用落库数（与 verified_count 同口径），未提供时回退到 len(findings)
     findings_count = saved_count if saved_count is not None else len(findings)
@@ -2783,16 +2881,13 @@ def _calculate_quality_score(
         if confidences
         else 0.0
     )
-    # 覆盖率
-    coverage_ratio = coverage_covered / coverage_total if coverage_total else 0.0
-
+    # 覆盖率仅作参考，不再参与质量分缩放（coverage_covered/coverage_total 参数
+    # 保留以兼容既有调用签名；覆盖率低不得压低或抬高评分结论）。
     score = (
         verification_ratio * 40
         + (1 - false_positive_ratio) * 30
         + avg_confidence * 30
     )
-    # 覆盖率作为调整项（覆盖率低则扣分）
-    score = score * (0.5 + 0.5 * coverage_ratio)
     return float(max(0.0, min(100.0, score)))
 
 
@@ -3181,6 +3276,7 @@ async def get_agent_task(
                         tokens_used += sub_stats.get("tokens_used", 0)
 
         # 手动构建响应数据
+        status_breakdown = await _get_verification_status_breakdown(db, task.id)
         response_data = {
             "id": task.id,
             "project_id": task.project_id,
@@ -3206,9 +3302,11 @@ async def get_agent_task(
             "findings_count": task.findings_count or 0,
             "total_findings": task.findings_count or 0,  # 兼容字段
             "verified_count": task.verified_count or 0,
+            "conditional_confirmed_count": status_breakdown.get("conditional_confirmed", 0),
+            "static_confirmed_count": task.static_confirmed_count or 0,
             "verified_findings": task.verified_count or 0,  # 兼容字段
             "false_positive_count": task.false_positive_count or 0,
-            "verification_status_breakdown": await _get_verification_status_breakdown(db, task.id),
+            "verification_status_breakdown": status_breakdown,
             "critical_count": task.critical_count or 0,
             "high_count": task.high_count or 0,
             "medium_count": task.medium_count or 0,
@@ -3546,6 +3644,135 @@ async def re_audit_agent_task(
     }
 
 
+# ============ reverify 服务端模板来源校验（P0 防洗白） ============
+# 只有「重放来源 attempt 自身」能证明来自服务端确定性模板，才允许把旧模板
+# nonce/proof token 刷新为本次随机值；否则按旧 attempt 原样处理，不做任何
+# token/nonce 替换或强证据元数据注入。
+_REVERIFY_DYNAMIC_TEMPLATE_KINDS = frozenset({"target_causal", "harness_only"})
+
+
+def _rebuild_server_template_commands(
+    finding: Any, prior_nonce: str, prior_finding_id: str
+) -> list[dict]:
+    """用验证引擎自身模板生成器按 prior_nonce 重建该 finding 的确定性命令。"""
+    import app.services.agent.agents.verification as _vmod
+    from app.services.agent.agents.verification import VerificationAgent
+
+    agent = VerificationAgent.__new__(VerificationAgent)
+    f = {
+        "_sandbox_finding_id": prior_finding_id or getattr(finding, "id", None) or "reverify",
+        "vulnerability_type": getattr(finding, "vulnerability_type", None) or "other",
+        "file_path": getattr(finding, "file_path", None) or "unknown",
+        "line_start": getattr(finding, "line_start", None) or 0,
+        "title": str(getattr(finding, "title", None) or ""),
+    }
+    orig_uuid4 = _vmod.uuid4
+    orig_register = _vmod._register_server_template_nonce
+
+    class _FixedUuid4:
+        def __init__(self, hex_value: str):
+            self.hex = hex_value
+
+        def __str__(self) -> str:
+            return self.hex
+
+    # 重建仅用于来源校验：临时屏蔽全局 nonce 注册表写入，避免被校验的旧元数据
+    # 因重建副作用进入可信集合。
+    _vmod.uuid4 = lambda: _FixedUuid4(prior_nonce)
+    _vmod._register_server_template_nonce = (
+        lambda nonce, token, kind="": {
+            "expected_nonce": str(nonce),
+            "proof_token": str(token),
+            "template_kind": str(kind),
+        }
+    )
+    try:
+        return agent._build_sandbox_commands([f])
+    finally:
+        _vmod.uuid4 = orig_uuid4
+        _vmod._register_server_template_nonce = orig_register
+
+
+def _prepare_reverify_fresh_nonce(
+    executable_poc: str,
+    replay_source_attempt: Any,
+    finding: Any,
+) -> tuple[str | None, str | None, str | None, str]:
+    """仅当重放来源 attempt 自身可证为服务端确定性模板时刷新 nonce/proof。
+
+    返回 (fresh_nonce, fresh_proof_token, template_kind, executed_poc)。
+    任一校验失败 → 命令原样执行且无 nonce/proof 强证据元数据（不洗白）。
+    """
+    from app.services.agent.agents.verification import (
+        _NONCE_RE,
+        _command_meta_keys,
+        _derived_proof_token_ok,
+    )
+
+    if not isinstance(replay_source_attempt, dict):
+        return None, None, None, executable_poc
+    prior_nonce = str(replay_source_attempt.get("expected_nonce") or "").strip()
+    prior_token = str(replay_source_attempt.get("proof_token") or "").strip()
+    prior_kind = str(replay_source_attempt.get("template_kind") or "").strip()
+    if not _NONCE_RE.fullmatch(prior_nonce) or not _derived_proof_token_ok(prior_nonce, prior_token):
+        return None, None, None, executable_poc
+    if prior_kind not in _REVERIFY_DYNAMIC_TEMPLATE_KINDS:
+        return None, None, None, executable_poc
+    prefix = prior_token[: -len(prior_nonce)]
+
+    # 唯一可信来源：命令归一化 key 命中服务端按 prior_nonce 重建的确定性模板注册表。
+    # 旧 attempt 自报 template_source/source/nonce_provenance 一律不构成放行依据。
+    m = re.search(r"^# FINDING_ID:(\S+)", executable_poc or "", re.M)
+    prior_finding_id = m.group(1) if m else ""
+    cmd_keys = set(_command_meta_keys(executable_poc))
+    server_registry_ok = False
+    try:
+        for cmd in _rebuild_server_template_commands(
+            finding, prior_nonce, prior_finding_id
+        ):
+            if (
+                cmd.get("expected_nonce") != prior_nonce
+                or cmd.get("proof_token") != prior_token
+                or cmd.get("template_kind") != prior_kind
+            ):
+                continue
+            if cmd_keys.intersection(_command_meta_keys(cmd.get("command") or "")):
+                server_registry_ok = True
+                break
+    except Exception as exc:
+        logger.debug(f"[Reverify] 服务端模板重建失败（按无模板来源处理）: {exc!r}")
+    if not server_registry_ok:
+        return None, None, None, executable_poc
+
+    fresh_nonce = uuid4().hex
+    fresh_proof_token = prefix + fresh_nonce
+    # 精确替换（不做任意子串 str.replace）：
+    # 1) NONCE = '<32hex>' / NONCE = "<32hex>" 赋值，仅匹配原 prior_nonce
+    nonce_assign = re.compile(
+        r"(NONCE\s*=\s*)(['\"])" + re.escape(prior_nonce) + r"\2"
+    )
+    executed_poc, n_nonce = nonce_assign.subn(
+        lambda m: f"{m.group(1)}{m.group(2)}{fresh_nonce}{m.group(2)}",
+        executable_poc,
+        count=1,
+    )
+    # 2) 精确 proof_token 字符串字面量（带引号边界）
+    token_literal = re.compile(r"(?P<q>['\"])" + re.escape(prior_token) + r"(?P=q)")
+    executed_poc, n_token = token_literal.subn(
+        lambda m: f"{m.group('q')}{fresh_proof_token}{m.group('q')}",
+        executed_poc,
+    )
+    if not (n_nonce or n_token):
+        return None, None, None, executable_poc
+    # 仅在来源与精确替换全部通过后，才把本次服务端签发的 nonce 登记进可信集合
+    try:
+        import app.services.agent.agents.verification as _vmod
+        _vmod._register_server_template_nonce(fresh_nonce, fresh_proof_token, prior_kind)
+    except (ImportError, ValueError, AttributeError) as exc:
+        logger.debug(f"[Reverify] 新 nonce 登记失败（manual_reverify provenance 兜底）: {exc!r}")
+    return fresh_nonce, fresh_proof_token, prior_kind, executed_poc
+
+
 @router.post("/{task_id}/findings/{finding_id}/reverify")
 async def reverify_finding(
     task_id: str,
@@ -3572,9 +3799,11 @@ async def reverify_finding(
 
     history_attempts = list(finding.sandbox_attempts or [])
     replay_command = None
+    replay_source_attempt = None
     for _a in reversed(history_attempts):
         if isinstance(_a, dict) and _a.get("success") and _a.get("command"):
             replay_command = str(_a["command"])
+            replay_source_attempt = _a
             break
 
     poc_code = (finding.poc_code or "").strip()
@@ -3593,10 +3822,28 @@ async def reverify_finding(
     executable_poc = replay_command or poc_code
 
     from app.core.config import settings
+    from app.services.agent.agents.verification import (
+        EVIDENCE_LEVEL_STATIC_CANDIDATE,
+        FABRICATION_MARKERS,
+        VULN_EVIDENCE_MARKERS,
+        _SERVER_PROVENANCE_FLAG,
+        _SERVER_PROVENANCE_SOURCE,
+        _classify_attempt_evidence,
+        _is_infra_error,
+        _is_static_confirmation_output,
+        compute_verification_status,
+    )
     from app.services.agent.tools.sandbox_tool import (
         SandboxConfig,
         SandboxManager,
         resolve_sandbox_network_enabled,
+    )
+
+    # P0 防洗白：仅 replay_source_attempt 自身可证为服务端确定性模板时，才按
+    # 精确 NONCE 赋值/proof_token 字面量刷新新随机 nonce（供 P0 引擎判定动态铁证）；
+    # 旧 LLM attempt / 旧固定 token / 跨 attempt 借用一律不重写命令、不注入强元数据。
+    fresh_nonce, fresh_proof_token, template_kind, executed_poc = (
+        _prepare_reverify_fresh_nonce(executable_poc, replay_source_attempt, finding)
     )
 
     # P13 T3：重跑端点与验证引擎同口径——用户配置（DB otherConfig.sandboxNetworkEnabled
@@ -3627,7 +3874,7 @@ async def reverify_finding(
                 detail="项目源码已被清理，请重新执行审计任务后再验证",
             )
     result = await manager.execute_poc(
-        poc_code=executable_poc,
+        poc_code=executed_poc,
         host_project_dir=host_project_dir,
         timeout=60,
     )
@@ -3644,18 +3891,72 @@ async def reverify_finding(
         m in combined_output
         for m in ("Traceback", "SyntaxError", "re.error", "unterminated", "IndentationError", "TabError")
     )
+    # 证据分级与 verification 引擎同口径（复用同一识别集，避免静态模板输出被
+    # 当成动态铁证/伪造证据）。
+    combined_lower = combined_output.lower()
+    static_evidence = _is_static_confirmation_output(combined_lower)
+    has_vuln_evidence = (
+        not static_evidence
+        and any(m.lower() in combined_lower for m in VULN_EVIDENCE_MARKERS)
+    )
+    fabricated = (
+        (has_vuln_evidence or static_evidence)
+        and any(m.lower() in combined_lower for m in FABRICATION_MARKERS)
+    )
+    infra_error = _is_infra_error(
+        combined_output, ran_in_container=exit_code is not None
+    ) or _is_infra_error(
+        executed_poc, ran_in_container=exit_code is not None
+    )
     now = datetime.now(UTC)
-    attempts = list(finding.sandbox_attempts or [])
-    attempts.append({
+    import hashlib as _hashlib
+
+    # 2026-12-31 防污染：本次重跑是独立的新执行——带随机 rerun_id/rerun_nonce、
+    # 全新 expected_nonce/proof_token 与输出校验摘要，作为新 attempt 的唯一元数据；
+    # 旧 attempts 仅保留作审计历史/重放命令回退，不进入本次状态推导。
+    rerun_id = uuid4().hex
+    rerun_nonce = uuid4().hex
+    new_attempt = {
         "tool": "poc-rerun",
         "success": success,
         "exit_code": exit_code,
-        "command": executable_poc,
+        "command": executed_poc,
         "evidence_summary": combined_output[:500],
         "poc_error": poc_error,
         "reason": "manual-rerun",
-    })
-    finding.sandbox_attempts = attempts
+        "rerun_id": rerun_id,
+        "rerun_nonce": rerun_nonce,
+        "executed_at": serialize_cst(now),
+        "source": _SERVER_PROVENANCE_SOURCE,
+        "finding_id": finding_id,
+        "file_path": getattr(finding, "file_path", None),
+        "line_start": getattr(finding, "line_start", None),
+        "target_ref": (
+            f"{getattr(finding, 'file_path')}:{getattr(finding, 'line_start')}"
+            if getattr(finding, "file_path", None)
+            and getattr(finding, "line_start", None)
+            else getattr(finding, "file_path", None)
+        ),
+        "expected_nonce": fresh_nonce,
+        "proof_token": fresh_proof_token,
+        "template_kind": template_kind,
+        "static_evidence": static_evidence,
+        "fabricated": fabricated,
+        "infra_error": infra_error,
+        "output_sha256": _hashlib.sha256(combined_output.encode("utf-8")).hexdigest(),
+    }
+    if fresh_nonce:
+        new_attempt["nonce_provenance"] = _SERVER_PROVENANCE_FLAG
+        new_attempt["server_registered_nonce"] = fresh_nonce
+    _ev_level, _ev_outcome = _classify_attempt_evidence(
+        new_attempt, template_kind=str(template_kind or "")
+    )
+    new_attempt["evidence_level"] = _ev_level
+    new_attempt["verification_outcome"] = _ev_outcome
+    history_attempts = list(finding.sandbox_attempts or [])
+    history_attempts.append(new_attempt)
+    finding.sandbox_attempts = history_attempts
+    # 旧 precondition_gate / evidence_level 等旧证据元数据不再继承到新结果
     finding.verification_result = {
         "method": "poc-rerun",
         "success": success,
@@ -3663,21 +3964,50 @@ async def reverify_finding(
         "stdout": stdout[:2000],
         "stderr": stderr[:2000],
         "executed_at": serialize_cst(now),
+        "rerun_id": rerun_id,
+        "rerun_nonce": rerun_nonce,
+        "static_evidence": static_evidence,
+        "fabricated": fabricated,
+        "poc_error": poc_error,
     }
-    # #2 修复：状态由确定性证据引擎推导（复用 compute_verification_status 纯函数），
-    # 不再二元 success→CONFIRMED else NOT_REPRODUCIBLE：
+    # #2 修复 + 2026-12-31 防污染：状态由确定性证据引擎推导（复用
+    # compute_verification_status 纯函数），输入严格限定为「本次新 attempt」：
+    # - 不再传入旧 attempts（旧 confirmed 铁证不得污染/维持新结论）
+    # - finding_view 不带旧 verdict/verification_status/precondition_gate
+    #   （旧状态、旧 FP 标注、旧前提门均不得充当新确认证据）
     # - rerun 成功且带漏洞触发证据 → confirmed
     # - PoC 自身崩溃 → needs_context（不误降级）
-    # - 历史 confirmed 铁证不被单次"未复现"推翻
-    from app.services.agent.agents.verification import compute_verification_status
-
-    finding_view = {"verdict": str(getattr(finding, "verification_status", "") or "")}
-    new_status, new_is_verified, _notes = compute_verification_status(
-        finding_view, attempts
+    # - 静态模板重跑（static_confirmed/STATIC_CONFIRMED 输出）永不升级 confirmed
+    finding_view = {
+        "file_path": getattr(finding, "file_path", None),
+        "line_start": getattr(finding, "line_start", None),
+        "vulnerability_type": getattr(finding, "vulnerability_type", None),
+        "title": getattr(finding, "title", None),
+    }
+    new_status, new_is_verified, new_notes = compute_verification_status(
+        finding_view, [new_attempt]
     )
+    if static_evidence and new_status in (
+        VerificationStatus.CONFIRMED,
+        VerificationStatus.CONDITIONAL_CONFIRMED,
+    ):
+        # 兜底：静态重跑即使混有动态标记也强制降档为静态候选（is_verified=False）
+        new_status = VerificationStatus.STATIC_CONFIRMED
+        new_is_verified = False
+        new_notes = dict(new_notes or {})
+        new_notes.update({
+            "verification_tier": "static_candidate",
+            "evidence_level": EVIDENCE_LEVEL_STATIC_CANDIDATE,
+        })
+    if new_notes:
+        finding.verification_result["notes"] = new_notes
+        # 新证据分级仅取本次推导结果（verification_result JSON 透出；不继承旧值）
+        _new_evidence_level = new_notes.get("evidence_level")
+        if _new_evidence_level:
+            finding.verification_result["evidence_level"] = str(_new_evidence_level)
     finding.verification_status = new_status
     finding.is_verified = new_is_verified
-    finding.verified_at = now
+    finding.verified_at = now if new_is_verified else None
     await db.commit()
 
     # P10-T4：finding 状态落库后重算任务计数器（verified_count 等），
@@ -5447,7 +5777,23 @@ async def generate_audit_report(
                 "security_score": task.security_score,
                 "total_files_analyzed": task.analyzed_files,
                 "total_findings": len(findings),
-                "verified_findings": sum(1 for f in findings if f.is_verified),
+                "verified_findings": sum(1 for f in findings if getattr(f, "verification_status", "") == "confirmed"),
+                "conditional_confirmed_findings": sum(
+                    1 for f in findings if getattr(f, "verification_status", "") == "conditional_confirmed"
+                ),
+                "static_candidate_findings": sum(
+                    1 for f in findings if getattr(f, "verification_status", "") == "static_confirmed"
+                ),
+                "false_positive_findings": sum(
+                    1 for f in findings if getattr(f, "verification_status", "") == "false_positive"
+                ),
+                # 明确区分「有 PoC 代码」与「动态已验证」，避免有 PoC=已验证的误导
+                "dynamic_verified_findings": sum(
+                    1 for f in findings if _finding_dynamic_verified(f)
+                ),
+                "poc_generated_findings": sum(
+                    1 for f in findings if _finding_poc_generated(f)
+                ),
                 "severity_distribution": {
                     "critical": sum(1 for f in findings if normalize_severity(f.severity) == 'critical'),
                     "high": sum(1 for f in findings if normalize_severity(f.severity) == 'high'),
@@ -5480,6 +5826,9 @@ async def generate_audit_report(
                     "suggestion": f.suggestion,
                     "fix_code": f.fix_code,
                     "verification_status": f.verification_status,
+                    "evidence_level": _finding_evidence_level(f),
+                    "poc_generated": _finding_poc_generated(f),
+                    "dynamic_verified": _finding_dynamic_verified(f),
                     "verification_result": f.verification_result,
                     "verification_method": f.verification_method,
                     "sandbox_attempts": f.sandbox_attempts,
@@ -5501,7 +5850,10 @@ async def generate_audit_report(
     high = sum(1 for f in findings if normalize_severity(f.severity) == 'high')
     medium = sum(1 for f in findings if normalize_severity(f.severity) == 'medium')
     low = sum(1 for f in findings if normalize_severity(f.severity) == 'low')
-    verified = sum(1 for f in findings if f.is_verified)
+    verified = sum(1 for f in findings if getattr(f, "verification_status", "") == "confirmed")
+    conditional_verified = sum(
+        1 for f in findings if getattr(f, "verification_status", "") == "conditional_confirmed"
+    )
     with_poc = sum(1 for f in findings if f.has_poc)
 
     # Calculate duration
@@ -5562,14 +5914,17 @@ async def generate_audit_report(
     md_lines.append("| 严重程度 | 数量 | 已验证 |")
     md_lines.append("|----------|-------|----------|")
     if critical > 0:
-        md_lines.append(f"| **严重 (CRITICAL)** | {critical} | {sum(1 for f in findings if normalize_severity(f.severity) == 'critical' and f.is_verified)} |")
+        md_lines.append(f"| **严重 (CRITICAL)** | {critical} | {sum(1 for f in findings if normalize_severity(f.severity) == 'critical' and getattr(f, "verification_status", "") == "confirmed")} |")
     if high > 0:
-        md_lines.append(f"| **高危 (HIGH)** | {high} | {sum(1 for f in findings if normalize_severity(f.severity) == 'high' and f.is_verified)} |")
+        md_lines.append(f"| **高危 (HIGH)** | {high} | {sum(1 for f in findings if normalize_severity(f.severity) == 'high' and getattr(f, "verification_status", "") == "confirmed")} |")
     if medium > 0:
-        md_lines.append(f"| **中危 (MEDIUM)** | {medium} | {sum(1 for f in findings if normalize_severity(f.severity) == 'medium' and f.is_verified)} |")
+        md_lines.append(f"| **中危 (MEDIUM)** | {medium} | {sum(1 for f in findings if normalize_severity(f.severity) == 'medium' and getattr(f, "verification_status", "") == "confirmed")} |")
     if low > 0:
-        md_lines.append(f"| **低危 (LOW)** | {low} | {sum(1 for f in findings if normalize_severity(f.severity) == 'low' and f.is_verified)} |")
+        md_lines.append(f"| **低危 (LOW)** | {low} | {sum(1 for f in findings if normalize_severity(f.severity) == 'low' and getattr(f, "verification_status", "") == "confirmed")} |")
     md_lines.append(f"| **总计** | {total} | {verified} |")
+    if conditional_verified:
+        md_lines.append("")
+        md_lines.append(f"*另有条件确认（需非默认前提）{conditional_verified} 条，单列不计入已验证。*")
     md_lines.append("")
 
     # Audit Metrics
@@ -5607,12 +5962,31 @@ async def generate_audit_report(
             md_lines.append("")
 
             for i, f in enumerate(severity_findings, 1):
-                verified_badge = "[已验证]" if f.is_verified else "[未验证]"
+                _vs = str(getattr(f, "verification_status", "") or "")
+                if _vs == "confirmed":
+                    verified_badge = "[已验证]"
+                elif _vs == "conditional_confirmed":
+                    verified_badge = "[条件确认-需非默认前提]"
+                elif _vs == "static_confirmed":
+                    verified_badge = "[静态候选-未确认]"
+                elif _vs == "false_positive":
+                    verified_badge = "[误报]"
+                else:
+                    verified_badge = "[未验证]"
                 poc_badge = " [含 PoC]" if f.has_poc else ""
 
                 md_lines.append(f"### {severity_level.upper()}-{i}: {f.title}")
                 md_lines.append("")
                 md_lines.append(f"**{verified_badge}**{poc_badge} | 类型: `{f.vulnerability_type}`")
+                md_lines.append("")
+                _ev_level_md = _finding_evidence_level(f)
+                _poc_gen_md = _finding_poc_generated(f)
+                _dyn_ver_md = _finding_dynamic_verified(f)
+                md_lines.append(
+                    f"**证据分级:** `{_ev_level_md or '未标注'}` | "
+                    f"PoC 已生成: {'是' if _poc_gen_md else '否'} | "
+                    f"动态已验证: {'是' if _dyn_ver_md else '否'}"
+                )
                 md_lines.append("")
 
                 if f.file_path:

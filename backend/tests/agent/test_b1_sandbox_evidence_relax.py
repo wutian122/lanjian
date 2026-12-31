@@ -8,8 +8,15 @@ def test_sandbox_match_relaxed_for_confirmed_evidence():
     attempt = {
         "success": True,
         "exit_code": 0,
+        "expected_nonce": "dcba260e4a1b9232b0393a1bc08a6523",
+        "proof_token": "SQL_POC_dcba260e4a1b9232b0393a1bc08a6523",
+        "template_kind": "target_causal",
+        "nonce_provenance": "server_registered",
         "target_ref": "/tmp/test_root/../../../etc/passwd",
-        "evidence_summary": "VULNERABILITY_CONFIRMED: Path traversal escapes root directory",
+        "evidence_summary": (
+            "VULNERABILITY_CONFIRMED: Path traversal escapes root directory; "
+            "proof_token=SQL_POC_dcba260e4a1b9232b0393a1bc08a6523"
+        ),
     }
     finding = {
         "vulnerability_type": "path_traversal",
@@ -51,11 +58,24 @@ def test_path_traversal_not_downgraded():
             {
                 "success": True,
                 "exit_code": 0,
+                "expected_nonce": "dcba260e4a1b9232b0393a1bc08a6523",
+                "proof_token": "SQL_POC_dcba260e4a1b9232b0393a1bc08a6523",
+                "template_kind": "target_causal",
+                "nonce_provenance": "server_registered",
                 "target_ref": "/tmp/test_root/../../../etc/passwd",
-                "evidence_summary": "VULNERABILITY_CONFIRMED: Path traversal escapes root directory",
+                "evidence_summary": (
+                    "VULNERABILITY_CONFIRMED: Path traversal escapes root directory; "
+                    "proof_token=SQL_POC_dcba260e4a1b9232b0393a1bc08a6523"
+                ),
             }
         ],
     }
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "confirmed"
     assert normalized["is_verified"] is True
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("dcba260e4a1b9232b0393a1bc08a6523", "SQL_POC_dcba260e4a1b9232b0393a1bc08a6523", "target_causal")
+_reg_server_nonce("dcba260e4a1b9232b0393a1bc08a6523", "SQL_POC_dcba260e4a1b9232b0393a1bc08a6523", "target_causal")

@@ -70,7 +70,7 @@ def _make_orch(monkeypatch, caps=None):
     monkeypatch.setattr(agent, "emit_thinking", AsyncMock())
     monkeypatch.setattr(agent, "check_messages", lambda: [])
     monkeypatch.setattr(agent, "_check_token_budget_exceeded", lambda: False)
-    # 覆盖率门禁桩为充分覆盖，让 finish 直达收尾
+    # 覆盖率参考统计桩（不再作为完成门禁）
     monkeypatch.setattr(
         agent, "_evaluate_current_coverage",
         lambda: SimpleNamespace(is_sufficient=True, covered_count=10, gaps=[]),

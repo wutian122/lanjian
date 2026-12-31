@@ -1,8 +1,10 @@
 import pytest
 import asyncio
+import json
 import tempfile
 import shutil
 import os
+from pathlib import Path
 from typing import Dict, Any
 from unittest.mock import AsyncMock, MagicMock
 from dataclasses import dataclass
@@ -272,3 +274,34 @@ def count_findings_by_type(findings: list, vuln_type: str) -> int:
 
 def count_findings_by_severity(findings: list, severity: str) -> int:
     return sum(1 for f in findings if f.get("severity") == severity)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _register_golden_fixture_server_nonces():
+    """模拟历史 DB 加载路径：登记 golden fixture 中服务端历史 attempt 的 nonce。
+
+    仅 `nonce_provenance=server_registered` 且 nonce/proof_token 严格由已知前缀
+    派生的记录才登记；LLM 自报伪造记录不会因该 fixture 获得可信来源。
+    """
+    fixture = Path(__file__).parent / "fixtures" / "verification_golden_tomcat.json"
+    if not fixture.exists():
+        return
+    from app.services.agent.agents.verification import _register_server_template_nonce
+
+    data = json.loads(fixture.read_text(encoding="utf-8"))
+    for case in data.get("cases", []) or []:
+        for attempt in case.get("sandbox_attempts", []) or []:
+            if (
+                isinstance(attempt, dict)
+                and attempt.get("nonce_provenance") == "server_registered"
+                and attempt.get("expected_nonce")
+                and attempt.get("proof_token")
+            ):
+                try:
+                    _register_server_template_nonce(
+                        attempt["expected_nonce"],
+                        attempt["proof_token"],
+                        attempt.get("template_kind", ""),
+                    )
+                except ValueError:
+                    pass

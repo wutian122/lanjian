@@ -316,8 +316,8 @@ def test_verification_results_recorded_per_finding(tmp_path):
     assert "verification_status=not_reproducible" in md
 
 
-def test_verification_static_confirmed_counts_as_passed(tmp_path):
-    """static_confirmed（代码推理确认）在 trace 中记为验证通过，状态原文保留在证据字段。"""
+def test_verification_static_confirmed_not_counts_as_passed(tmp_path):
+    """2026-12-30：static_confirmed 是静态候选（未确认），trace 不再记验证通过。"""
     trace = _make_trace(tmp_path)
     agent = _make_verification_agent()
     agent.trace_manager = trace
@@ -331,8 +331,27 @@ def test_verification_static_confirmed_counts_as_passed(tmp_path):
     ])
 
     md = trace.trace_md.read_text(encoding="utf-8")
-    assert "验证通过" in md
+    assert "验证通过" not in md
     assert "verification_status=static_confirmed" in md
+
+
+def test_verification_conditional_confirmed_counts_as_passed(tmp_path):
+    """条件型确认（动态成立但需非默认前提）trace 记为验证通过。"""
+    trace = _make_trace(tmp_path)
+    agent = _make_verification_agent()
+    agent.trace_manager = trace
+
+    agent._trace_verification_results([
+        {
+            "id": "f-4", "title": "SSI exec", "vulnerability_type": "command_injection",
+            "verification_status": VerificationStatus.CONDITIONAL_CONFIRMED,
+            "sandbox_attempts": [],
+        }
+    ])
+
+    md = trace.trace_md.read_text(encoding="utf-8")
+    assert "验证通过" in md
+    assert "verification_status=conditional_confirmed" in md
 
 
 # ---------- 4. 非致命 ----------

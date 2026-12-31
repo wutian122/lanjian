@@ -268,7 +268,7 @@ class TestVerdictMapping:
         # 动态 confirmed 仅由确定性证据引擎给出；merge 关口按系统口径落 static_confirmed
         assert out["verification_status"] == "static_confirmed"
         assert out["verdict"] == "static_confirmed"
-        assert out["is_verified"] is True
+        assert out["is_verified"] is False
 
     def test_confirmed_uppercase_normalized(self):
         agent = _normalize_agent()

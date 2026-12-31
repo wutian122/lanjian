@@ -61,9 +61,17 @@ class TestMarkerSemanticsP7:
         assert self._agent()._attempt_has_vuln_evidence(attempt) is False
 
     def test_confirmed_with_real_semantics_accepted(self):
+        # P0：动态铁证必须由确定性模板产生并携带 nonce 派生 proof_token
         attempt = {
             "success": True, "exit_code": 0,
-            "evidence_summary": "VULNERABILITY_CONFIRMED: exploit successful, payload executed",
+            "expected_nonce": "6e0e05e469fc5a3f1ad6691b1218e140",
+            "proof_token": "SQL_POC_6e0e05e469fc5a3f1ad6691b1218e140",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
+            "evidence_summary": (
+                "VULNERABILITY_CONFIRMED: exploit successful, payload executed; "
+                "proof_token=SQL_POC_6e0e05e469fc5a3f1ad6691b1218e140"
+            ),
         }
         assert self._agent()._attempt_has_vuln_evidence(attempt) is True
 
@@ -94,3 +102,8 @@ class TestShortcutTighteningP7:
         assert any("real_poc" in c for c in cmds), f"运行时证据未绑定: {cmds}"
         # 占位符命令被剔除
         assert not any("..." in c for c in cmds)
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("6e0e05e469fc5a3f1ad6691b1218e140", "SQL_POC_6e0e05e469fc5a3f1ad6691b1218e140", "target_causal")

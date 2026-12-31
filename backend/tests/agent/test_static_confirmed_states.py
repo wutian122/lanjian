@@ -19,7 +19,14 @@ def test_confirmed_with_vuln_evidence_stays_confirmed():
                 "success": True,
                 "exit_code": 0,
                 "target_ref": "app.py:10",
-                "evidence_summary": "VULNERABILITY_CONFIRMED: SSTI verified",
+                "expected_nonce": "1671486ae81a43f2ae2da86ab90e8981",
+                "proof_token": "SQL_POC_1671486ae81a43f2ae2da86ab90e8981",
+                "template_kind": "target_causal",
+                "nonce_provenance": "server_registered",
+                "evidence_summary": (
+                    "VULNERABILITY_CONFIRMED: SSTI verified; "
+                    "proof_token=SQL_POC_1671486ae81a43f2ae2da86ab90e8981"
+                ),
             }
         ],
     }
@@ -86,12 +93,9 @@ def test_static_confirmed_low_confidence_not_promoted():
     assert normalized["is_verified"] is False
 
 
-def test_static_confirmed_included_in_verified_count_semantic():
-    """P10-T4：static_confirmed + is_verified=True 与 confirmed 并列计入
-    verified_count 合计（旧口径将其排除，造成 UI/报告裂缝）。
-
-    Task 6：软证据升级现要求真实 attempt——此处 PoC 在沙箱真实执行（exit 0，
-    无动态铁证），升级合法生效后再验计数口径。"""
+def test_static_confirmed_is_candidate_not_in_verified_count():
+    """2026-12-30：static_confirmed 降档为静态候选（is_verified=False，不计
+    verified_count）；只有默认配置可达的动态 confirmed 才计入。"""
     from app.models.agent_task import VERIFIED_COUNT_STATUSES
 
     agent = VerificationAgent.__new__(VerificationAgent)
@@ -115,6 +119,10 @@ def test_static_confirmed_included_in_verified_count_semantic():
     }
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == VerificationStatus.STATIC_CONFIRMED
-    assert normalized["is_verified"] is True
-    # P10-T4 新口径：static_confirmed 在 verified_count 计入集合内
-    assert normalized["verification_status"] in VERIFIED_COUNT_STATUSES
+    assert normalized["is_verified"] is False
+    assert normalized["verification_status"] not in VERIFIED_COUNT_STATUSES
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("1671486ae81a43f2ae2da86ab90e8981", "SQL_POC_1671486ae81a43f2ae2da86ab90e8981", "target_causal")

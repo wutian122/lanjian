@@ -159,14 +159,14 @@ async def test_f8_three_failed_analysis_batches_not_completed_perfect(monkeypatc
 
 
 def test_f8_scoring_returns_none_for_gap_zero_findings():
-    """评分回归：gaps=True 的 0 findings 任务返回 None（无法评分），
-    只有干净完成才允许 100。"""
+    """评分回归：gaps=True 的 0 findings 任务返回 None（无法评分）；
+    正常完成但零发现不得显示 100——零发现防呆记 0.0（无可评证据）。"""
     from app.api.v1.endpoints.agent_tasks import (
         _calculate_quality_score,
         _calculate_security_score,
     )
 
     assert _calculate_security_score([], gaps=True) is None
-    assert _calculate_security_score([], gaps=False) == 100.0
+    assert _calculate_security_score([], gaps=False) == 0.0
     assert _calculate_quality_score([], 0, 0, 10, saved_count=0, gaps=True) is None
-    assert _calculate_quality_score([], 0, 0, 10, saved_count=0, gaps=False) == 100.0
+    assert _calculate_quality_score([], 0, 0, 10, saved_count=0, gaps=False) == 0.0

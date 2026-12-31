@@ -158,9 +158,11 @@ async def test_reverify_finding_runs_poc_and_updates_status():
             )
 
     assert resp["success"] is True
-    assert resp["verification_status"] == VerificationStatus.CONFIRMED
-    assert finding.is_verified is True
-    assert finding.verification_status == VerificationStatus.CONFIRMED
+    # P0（2026-12-31）证据分级：无 nonce 派生的 proof token 的 marker 仅为静态候选，
+    # 不得判 confirmed（LLM/旧常量自印 marker 不再作为动态铁证）。
+    assert resp["verification_status"] == VerificationStatus.STATIC_CONFIRMED
+    assert finding.is_verified is False
+    assert finding.verification_status == VerificationStatus.STATIC_CONFIRMED
     assert finding.sandbox_attempts and len(finding.sandbox_attempts) == 1
     assert finding.verification_result["method"] == "poc-rerun"
     # P10-T4：计数器重算 5 条查询，首末各提交一次

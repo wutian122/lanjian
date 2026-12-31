@@ -37,6 +37,7 @@ class TestVerificationStatusBreakdown:
         breakdown = await _get_verification_status_breakdown(db, "task-1")
         assert breakdown == {
             "confirmed": 2,
+            "conditional_confirmed": 0,
             "static_confirmed": 0,
             "not_reproducible": 9,
             "needs_context": 3,
@@ -63,6 +64,7 @@ class TestVerificationStatusBreakdown:
         breakdown = await _get_verification_status_breakdown(db, "task-1")
         assert breakdown == {
             "confirmed": 0,
+            "conditional_confirmed": 0,
             "static_confirmed": 0,
             "not_reproducible": 0,
             "needs_context": 0,
@@ -84,19 +86,21 @@ class TestVerificationStatusBreakdown:
         assert breakdown["not_reproducible"] == 0
 
     @pytest.mark.asyncio
-    async def test_breakdown_total_includes_static_confirmed(self):
-        """P10-T4：合计（含静态）= confirmed + static_confirmed，
-        前端据此渲染「动态确认 N · 合计 M（含静态）」双标。"""
+    async def test_breakdown_total_counts_only_confirmed(self):
+        """2026-12-30：verified_count 口径只含 confirmed；conditional 单列；
+        static_confirmed 仅候选不计入合计。"""
         from app.models.agent_task import VERIFIED_COUNT_STATUSES
 
         db = AsyncMock()
         db.execute.return_value = _mock_all([
             ("confirmed", 2),
+            ("conditional_confirmed", 1),
             ("static_confirmed", 3),
             ("not_reproducible", 1),
         ])
         breakdown = await _get_verification_status_breakdown(db, "task-1")
         total = sum(breakdown[s] for s in VERIFIED_COUNT_STATUSES)
-        assert total == 5
-        assert breakdown["confirmed"] == 2  # 动态确认单独可读
+        assert total == 2
+        assert breakdown["confirmed"] == 2
+        assert breakdown["conditional_confirmed"] == 1
         assert breakdown["static_confirmed"] == 3

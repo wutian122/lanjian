@@ -83,7 +83,7 @@ def test_bare_static_confirmed_marker_derives_static_confirmed():
     agent._attach_runtime_sandbox_attempts(finding)
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
 
 
 def test_bare_static_confirmed_with_detail_suffix_recognized():
@@ -102,7 +102,7 @@ def test_bare_static_confirmed_with_detail_suffix_recognized():
         agent._attach_runtime_sandbox_attempts(finding)
         normalized = agent._normalize_verification_outcome(finding)
         assert normalized["verification_status"] == "static_confirmed", marker
-        assert normalized["is_verified"] is True
+        assert normalized["is_verified"] is False
 
 
 def test_static_confirmed_case_insensitive():
@@ -131,8 +131,9 @@ def test_no_network_degradation_note_mentions_sandbox_offline():
 
 # ============ ③ 对照：真未复现不被误升 ============
 
-def test_no_sink_observation_stays_not_reproducible():
-    """无确认标记（NO_SINK）→ 不打 static_evidence，终态 not_reproducible（不误升）。"""
+def test_no_sink_observation_is_static_candidate_not_not_reproducible():
+    """P0：NO_SINK 为静态候选口径 → static_confirmed（候选，is_verified=False），
+    不再落 not_reproducible（非真实目标因果攻击执行）。"""
     agent = _record_agent()
     obs = (
         "沙箱执行结果\n退出码: 0\n标准输出:\n```\n"
@@ -147,14 +148,17 @@ def test_no_sink_observation_stays_not_reproducible():
     )
     attempt = agent._sandbox_attempts[-1]
     assert attempt["static_evidence"] is False
+    assert attempt["evidence_level"] == "static_candidate"
+    assert attempt["verification_outcome"] == "no_sink"
     assert agent._attempt_has_vuln_evidence(attempt) is False
 
     finding = _ssrf_finding()
     finding["_sandbox_finding_id"] = "f-t1-ns"
     agent._attach_runtime_sandbox_attempts(finding)
     normalized = agent._normalize_verification_outcome(finding)
-    assert normalized["verification_status"] == "not_reproducible"
+    assert normalized["verification_status"] == "static_confirmed"
     assert normalized["is_verified"] is False
+    assert normalized["evidence_level"] == "static_candidate"
 
 
 # ============ ④ P13 终审 Important #2：伪造检测与 static_evidence 解耦 ============

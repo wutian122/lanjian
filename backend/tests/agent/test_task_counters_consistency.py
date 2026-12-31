@@ -135,8 +135,8 @@ class TestRecalcCountersFromDB:
         assert task.verified_count == 3
 
     @pytest.mark.asyncio
-    async def test_verified_predicate_includes_static_confirmed(self):
-        """P10-T4 RED 锁定：verified_count 的 SQL 谓词须同时纳入 static_confirmed。
+    async def test_verified_predicate_only_confirmed(self):
+        """2026-12-30 口径：verified_count 的 SQL 谓词只纳 confirmed；static 候选剔除。
 
         直接编译真实 SQLAlchemy 语句检查（mock 的返回值无法证明谓词语义）。
         """
@@ -146,13 +146,14 @@ class TestRecalcCountersFromDB:
             _mock_all([]),
             _mock_scalar(0),
             _mock_scalar(0),
-            _mock_scalar(0),  # static_confirmed_count
+            _mock_scalar(0),  # static_confirmed_count（候选）
             _mock_scalar(0),  # P8: false_positive_count
         ]
         await _recalc_task_counters_from_db(db, task, "task-1")
         # 第 3 次 execute 为 verified_count 计数语句
         verified_stmt = db.execute.call_args_list[2].args[0]
         compiled = str(verified_stmt.compile(compile_kwargs={"literal_binds": True}))
-        assert "static_confirmed" in compiled
+        assert "static_confirmed" not in compiled
+        assert "conditional_confirmed" not in compiled
         assert "confirmed" in compiled
         assert "is_verified" in compiled

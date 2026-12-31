@@ -1,7 +1,7 @@
 """P10-T4 回填脚本单测：backfill_verified_count.py。
 
 验证：
-- 重算口径（is_verified=True 且 status in confirmed/static_confirmed）；
+- 重算口径（2026-12-30：is_verified=True 且 status==confirmed；conditional 单列；static 候选不计）；
 - 无匹配任务新值为 0；
 - 新旧相同不产生更新（幂等）；
 - --dry-run 零写入零提交；
@@ -98,7 +98,8 @@ class TestFetchVerifiedCounts:
         sql = db.executed_sql[0]
         assert "is_verified" in sql
         assert "confirmed" in sql
-        assert "static_confirmed" in sql
+        assert "static_confirmed" not in sql
+        assert "conditional_confirmed" not in sql
 
 
 class TestRunBackfill:

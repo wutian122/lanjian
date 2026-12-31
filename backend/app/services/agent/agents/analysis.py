@@ -1134,6 +1134,8 @@ class AnalysisAgent(BaseAgent):
         self._f4_negative_streak = 0
         self._successful_tool_steps = 0
         self._correction_pending = False
+        self._empty_retry_count = 0
+        self._degenerate_retry_count = 0
         
         project_info = input_data.get("project_info", {})
         config = input_data.get("config", {})
@@ -1413,21 +1415,37 @@ class AnalysisAgent(BaseAgent):
                 # 🔥 Enhanced: Handle empty LLM response with better diagnostics
                 # tool_calls 形态正文为空属正常（arguments 在 tool_calls 中），不判空
                 if (not llm_output or not llm_output.strip()) and not tool_calls_this_round:
-                    empty_retry_count = getattr(self, '_empty_retry_count', 0) + 1
-                    self._empty_retry_count = empty_retry_count
-                    
-                    # 🔥 记录更详细的诊断信息
-                    logger.warning(
-                        f"[{self.name}] Empty LLM response in iteration {self._iteration} "
-                        f"(retry {empty_retry_count}/3, tokens_this_round={tokens_this_round})"
-                    )
-                    
-                    if empty_retry_count >= 3:
-                        logger.error(f"[{self.name}] Too many empty responses, generating fallback result")
-                        error_message = "连续收到空响应，使用回退结果"
-                        await self.emit_event("warning", error_message)
-                        # 🔥 不是直接 break，而是尝试生成一个回退结果
-                        break
+                    _empty_kind = getattr(self, "_last_empty_kind", None)
+                    if _empty_kind == "degenerate":
+                        degenerate_retry_count = getattr(
+                            self, "_degenerate_retry_count", 0
+                        ) + 1
+                        self._degenerate_retry_count = degenerate_retry_count
+                        logger.warning(
+                            f"[{self.name}] Degenerate output discarded in iteration "
+                            f"{self._iteration} (degenerate retry "
+                            f"{degenerate_retry_count}/{self.DEGENERATE_RETRY_LIMIT}, "
+                            f"tokens_this_round={tokens_this_round})"
+                        )
+                        if degenerate_retry_count >= self.DEGENERATE_RETRY_LIMIT:
+                            logger.error(
+                                f"[{self.name}] Too many degenerate discards, generating fallback result"
+                            )
+                            error_message = "连续输出被重复检测丢弃（F2），使用回退结果"
+                            await self.emit_event("warning", error_message)
+                            break
+                    else:
+                        empty_retry_count = getattr(self, '_empty_retry_count', 0) + 1
+                        self._empty_retry_count = empty_retry_count
+                        logger.warning(
+                            f"[{self.name}] Empty LLM response in iteration {self._iteration} "
+                            f"(retry {empty_retry_count}/3, tokens_this_round={tokens_this_round})"
+                        )
+                        if empty_retry_count >= 3:
+                            logger.error(f"[{self.name}] Too many empty responses, generating fallback result")
+                            error_message = "连续收到空响应，使用回退结果"
+                            await self.emit_event("warning", error_message)
+                            break
                     
                     # 🔥 更有针对性的重试提示
                     # Task 20：按空响应形态注入 nudge 前缀（形态 B=只思考无正文 /
@@ -1438,7 +1456,11 @@ class AnalysisAgent(BaseAgent):
                             if analysis_tools is not None else ""
                         )
                     )
-                    retry_prompt = f"""收到空响应。请根据以下格式输出你的思考和行动：
+                    retry_header = (
+                        "上一轮输出被重复检测丢弃。请按下列格式只输出一个 Action："
+                        if _empty_kind == "degenerate" else "收到空响应。"
+                    )
+                    retry_prompt = f"""{retry_header}请根据以下格式输出你的思考和行动：
 
 Thought: [你对当前安全分析情况的思考]
 Action: [工具名称，如 read_file, search_code, pattern_match, semgrep_scan]
@@ -1459,8 +1481,9 @@ Final Answer: {{"findings": [...], "summary": "..."}}"""
                     })
                     continue
                 
-                # 重置空响应计数器
+                # 重置空响应/退化丢弃计数器
                 self._empty_retry_count = 0
+                self._degenerate_retry_count = 0
 
                 # 解析 LLM 响应（Task 8 双形态）
                 # tool_calls 优先：submit_findings 的 arguments 由服务端 tool-call-parser

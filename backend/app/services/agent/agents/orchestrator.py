@@ -19,13 +19,11 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from ..core.coverage import CoverageMatrix
 from ..core.attack_chain import AttackChainAnalyzer
 from ..core.cross_round import CrossRoundContext
 from ..coverage import CoverageStatus, evaluate_coverage
 from ..json_parser import AgentJsonParser
 from ..prompts import CORE_SECURITY_PRINCIPLES, MULTI_AGENT_RULES, build_enhanced_prompt
-from ..round_strategy import RoundContext
 from ..strict_finding import (
     MIN_CANDIDATE_CONFIDENCE,
     MIN_CONFIDENCE_THRESHOLD,
@@ -440,15 +438,14 @@ class OrchestratorAgent(BaseAgent):
         self._verification_max_retries: int = 2
         self._verification_all_confirmed: bool = False
         self._turn_reserve_prompted: bool = False
-        self._coverage_gap_prompted: bool = False
         self._recon_initial_findings: list[dict] = []
         self._search_registry: dict[str, set] = {
             "files_read": set(),
             "grep_patterns": set(),
         }
         self._hard_coverage_block_count: int = 0
-        self._coverage_bypassed: bool = False  # 安全阀是否放行（覆盖率不足但超过拦截上限）
-        self._coverage_bypass_info: dict[str, Any] = {}  # 放行时的覆盖率缺口信息
+        self._coverage_bypassed: bool = False  # 安全阀是否放行（真实缺口：产出下限/超时/预算耗尽等）
+        self._coverage_bypass_info: dict[str, Any] = {}  # 覆盖率参考/缺口统计（仅作参考）
         self._semgrep_force_verified: bool = False  # P3: Semgrep 发现是否已强制通过验证门禁
         self._semgrep_hot_files: list[str] = []
         self._semgrep_findings: list[dict[str, Any]] = []
@@ -679,7 +676,7 @@ class OrchestratorAgent(BaseAgent):
         D12：顺序对齐条目经 _gate_evidence_findings 排除，不参与真实验证口径。
         """
         for finding in self._gate_evidence_findings():
-            if finding.get("verification_status") == "confirmed":
+            if finding.get("verification_status") in ("confirmed", "conditional_confirmed"):
                 sandbox_attempts = finding.get("sandbox_attempts", [])
                 if isinstance(sandbox_attempts, list) and len(sandbox_attempts) > 0:
                     has_success = any(
@@ -780,7 +777,7 @@ class OrchestratorAgent(BaseAgent):
             if is_verification_work_item(f)
             and (
                 f.get("verification_status")
-                not in ("confirmed", "static_confirmed", "not_reproducible", "false_positive")
+                not in ("confirmed", "conditional_confirmed", "static_confirmed", "not_reproducible", "false_positive")
                 or not self._has_valid_sandbox_evidence()
             )
         ]
@@ -795,7 +792,8 @@ class OrchestratorAgent(BaseAgent):
 
     # Task 8: 视为"已沙箱验证收口"的终态集合（与 finish 门禁口径一致）
     _SANDBOX_TERMINAL_VERIFIED_STATUSES = (
-        "confirmed", "static_confirmed", "not_reproducible", "false_positive",
+        "confirmed", "conditional_confirmed", "static_confirmed",
+        "not_reproducible", "false_positive",
     )
 
     def _mark_released_unverified_findings(self, reason: str) -> int:
@@ -860,7 +858,8 @@ class OrchestratorAgent(BaseAgent):
 
     # P9 终局 sweep：状态单调只升序位（false_positive 不经 sweep 升级）
     _SWEEP_STATUS_RANK: dict[str, int] = {
-        "confirmed": 4,
+        "confirmed": 5,
+        "conditional_confirmed": 4,
         "static_confirmed": 3,
         "not_reproducible": 2,
         "needs_context": 0,
@@ -966,7 +965,7 @@ class OrchestratorAgent(BaseAgent):
         return changed
 
     def _evaluate_current_coverage(self) -> Any:
-        """基于当前 findings 与文本证据评估软覆盖率。"""
+        """基于当前 findings 与文本证据评估参考覆盖率（不参与门禁/终态）。"""
         text_evidence: list[str] = []
         text_evidence.extend(str(step.thought) for step in self._steps if step.thought)
         text_evidence.extend(str(step.observation) for step in self._steps if step.observation)
@@ -1005,7 +1004,7 @@ class OrchestratorAgent(BaseAgent):
         """D12：finish 门禁「真实验证」口径——顺序对齐条目单独分桶排除。
 
         aligned 条目的身份按报告顺序承接（可能错绑），不参与 D1/D2/D3
-        真验证口径、不计 completed 名义；门禁统计/覆盖率矩阵统一消费本方法。
+        真验证口径、不计 completed 名义；验证门禁统计与覆盖率参考评估消费本方法。
         """
         return [
             f for f in self._actionable_findings()
@@ -1219,12 +1218,11 @@ class OrchestratorAgent(BaseAgent):
             self._output_floor_violated = False
 
     def _apply_output_floor_closeout(self) -> bool:
-        """Task 11: 产出下限违规且兜底后仍 0 可验证产出 → 覆盖不足语义收口。
+        """Task 11: 产出下限违规且兜底后仍 0 可验证产出 → 真实缺口收口。
 
         记 gate="output_floor" observation，置 coverage_bypassed（reason=
-        output_floor_violated，completed_with_gaps）并放开覆盖率拦截让 LLM 能
-        finish（否则 0 findings 下软/硬覆盖率门禁与 analysis max_dispatch 形成
-        死循环）。有兜底候选可送沙箱验证时不收口，返回 False 由验证门禁接管。
+        output_floor_violated，completed_with_gaps）。有兜底候选可送沙箱
+        验证时不收口，返回 False 由验证门禁接管。
         """
         if not self._output_floor_violated:
             return False
@@ -1234,7 +1232,7 @@ class OrchestratorAgent(BaseAgent):
             self._record_gate_observation(
                 "output_floor",
                 "Analysis 强制总结 0 候选 0 豁免（产出下限违规），Semgrep 兜底亦无发现，"
-                "按覆盖不足收口（completed_with_gaps），报告呈现"
+                "按产出下限违规收口（completed_with_gaps），报告呈现"
                 "“分析未按要求产出候选”",
             )
         if not self._coverage_bypassed:
@@ -1509,7 +1507,7 @@ class OrchestratorAgent(BaseAgent):
             )
 
     def _apply_deadline_bypass(self, reason: str) -> None:
-        """按预算治理语义设置覆盖率安全阀 metadata（复用 5 字段唯一构造点）。"""
+        """按预算治理语义设置真实缺口放行 metadata（复用 5 字段唯一构造点）。"""
         if self._coverage_bypassed:
             return
         self._coverage_bypassed = True
@@ -1524,7 +1522,7 @@ class OrchestratorAgent(BaseAgent):
     def _finalize_budget_metadata(self) -> None:
         """收口统一预算 metadata（fix-audit-time-budget-2026-08）。
 
-        优先级：task_timeout（watchdog 到点）> 已置 bypass（token/覆盖率门禁/
+        优先级：task_timeout（watchdog 到点）> 已置 bypass（token 预算/产出下限/
         task_deadline_exhausted 先写先赢）> dispatch_budget_exhausted（0 发现且
         存在调度失败）。
         """
@@ -1645,8 +1643,8 @@ class OrchestratorAgent(BaseAgent):
         block_count: int,
         extra: dict | None = None,
     ) -> dict:
-        """P2: 统一构造 coverage_bypass_info，确保所有放行分支携带完整字段
-        (reason/covered_count/total_dimensions/gaps/block_count)，供前端低覆盖率告警。"""
+        """P2: 统一构造 coverage_bypass_info，确保所有放行/参考分支携带完整字段
+        (reason/covered_count/total_dimensions/gaps/block_count)，供报告与评分参考。"""
         info = {
             "reason": reason,
             "covered_count": covered_count,
@@ -2256,7 +2254,7 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
                         except Exception as e:
                             logger.warning(f"[Orchestrator] Semgrep fallback on finish failed (non-fatal): {e}")
                         self._apply_output_floor_closeout()
-                    # 🔥 弹性终止门禁：三层门禁保障审计质量
+                    # 🔥 弹性终止门禁：验证证据门禁保障审计质量
                     # Task 11: has_findings 按可验证产出口径（recon 上下文线索不算）；
                     # Task 12: 门禁拦截消息/observation 的计数同口径（候选计入、
                     # recon 不计），避免向 LLM 与 observations 报含 recon 的虚高数量。
@@ -2266,7 +2264,7 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
                     verification_dispatched = "verification" in self._dispatched_tasks
                     verification_count = self._dispatched_tasks.get("verification", 0)
                     has_sandbox_evidence = self._has_valid_sandbox_evidence()
-                    # R4: 连续被门禁拒绝达上限后，停止强制重派 verification，直接放行按覆盖率收尾。
+                    # R4: 连续被门禁拒绝达上限后，停止强制重派 verification，直接放行按当前结果收尾。
                     # 根治历史"拒绝→重派→再拒绝"的 token 黑洞循环（生产任务 8 轮失控）。
                     try:
                         max_redispatch = getattr(
@@ -2324,7 +2322,7 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
                         self._gate_release_reason = "gate_release_after_max_redispatch"
                         await self.emit_event(
                             "warning",
-                            f"⚠️ 验证门禁已达最大重试次数（{max_redispatch} 次），不再强制重派 verification，按覆盖率收尾"
+                            f"⚠️ 验证门禁已达最大重试次数（{max_redispatch} 次），不再强制重派 verification，按当前结果收尾"
                         )
                         await self.emit_llm_decision(
                             "放行完成",
@@ -2348,7 +2346,7 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
                     ]
                     unverified_semgrep = [
                         f for f in semgrep_findings
-                        if f.get("verification_status") not in ("confirmed", "verified", "not_reproducible", "false_positive")
+                        if f.get("verification_status") not in ("confirmed", "conditional_confirmed", "verified", "not_reproducible", "false_positive")
                         and f.get("is_verified") != True
                     ]
                     if unverified_semgrep and not self._semgrep_force_verified:
@@ -2393,7 +2391,7 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
                     # R5: 判定修正——needs_context（未确认/未尝试）视为未验证。
                     # 原逻辑 `not verification_status` 被 analysis 默认写入的 needs_context 击穿，
                     # 导致"确保所有 finding 都送去验证"永不触发（生产任务 4/5 发现从未送验）。
-                    UNVERIFIED_TERMINAL = {"confirmed", "static_confirmed", "not_reproducible", "false_positive"}
+                    UNVERIFIED_TERMINAL = {"confirmed", "conditional_confirmed", "static_confirmed", "not_reproducible", "false_positive"}
                     # 用 _all_findings 现取值（不得用本轮初的 actionable_findings
                     # 快照）：R4 放行分支的 _maybe_dispatch_force_verification 在
                     # 此之前 await 完成并把验证结果 merge 回 _all_findings
@@ -2433,147 +2431,9 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
                         })
                         continue
 
-                    # 🔥 P3: 覆盖率过低时，禁止无休止的 Verification 重试，优先补充 Analysis
-                    coverage_check = self._evaluate_current_coverage()
-                    if (coverage_check.covered_count < 4
-                        and verification_count >= 2
-                        and not has_sandbox_evidence):
-                        await self.emit_event(
-                            "warning",
-                            f"⚠️ 覆盖率仅 {coverage_check.covered_count}/10，"
-                            f"已调度 {verification_count} 次 Verification 无沙箱通过，"
-                            f"强制优先补充 Analysis 覆盖（而非继续重试验证）"
-                        )
-                        self._conversation_history.append({
-                            "role": "user",
-                            "content": (
-                                f"⚠️ **覆盖率优化干预**: 当前仅覆盖 {coverage_check.covered_count}/10 个安全维度。"
-                                f"已调度 {verification_count} 次 Verification Agent 但无沙箱通过。"
-                                f"继续重试验证不会提升覆盖率。\n\n"
-                                "请立即调度 **analysis Agent** 补充审计未覆盖的安全维度：\n"
-                                f"Action: dispatch_agent\n"
-                                f"Action Input: {{\"agent\": \"analysis\", "
-                                f"\"task\": \"补充审计未覆盖的安全维度(D1-D10)，当前仅覆盖 "
-                                f"{coverage_check.covered_count}/10。请使用 read_file + search_code +"
-                                f"semgrep_scan 系统性地覆盖缺失维度\"}}\n\n"
-                                "在覆盖率提升前，不要再调度 verification Agent。"
-                            ),
-                        })
-                        continue
+                    # 覆盖率仅作参考统计，不再拦截/重试/强制降级任务终态。
 
-                    coverage_report = self._evaluate_current_coverage()
-                    # ✅ FIX: 如果 auto-bypass 已触发（_hard_coverage_block_count >= 3），跳过软门禁
-                    if not coverage_report.is_sufficient and self._hard_coverage_block_count < 3:
-                        round_context = RoundContext.from_coverage(
-                            coverage_report,
-                            previous_findings=self._all_findings,
-                        )
-                        await self.emit_event(
-                            "warning",
-                            f"⚠️ 覆盖率不足：{coverage_report.covered_count}/10，要求补漏后再完成（第{self._hard_coverage_block_count + 1}次提醒）",
-                        )
-                        self._conversation_history.append({
-                            "role": "user",
-                            "content": f"{coverage_report.to_prompt()}\n\n{round_context.to_agent_prompt()}\n\n**注意：你必须调度 Analysis Agent 补充未覆盖的维度后再 finish。当前未覆盖维度已列出，请逐一排查。**",
-                        })
-                        continue
-
-                    # 硬性覆盖率门禁 - 不可被 LLM 跳过（带逃逸路径）
-                    coverage_matrix = CoverageMatrix()
-                    # D12：硬覆盖矩阵同样排除顺序对齐条目
-                    for finding in self._gate_evidence_findings():
-                        dim = CoverageMatrix.map_finding_to_dimension(finding.get("vulnerability_type", ""))
-                        if dim:
-                            coverage_matrix.mark_covered(dim, evidence=finding.get("title", ""))
-                    for pattern in self._search_registry.get("grep_patterns", set()):
-                        dim = CoverageMatrix.map_pattern_to_dimension(pattern)
-                        if dim:
-                            coverage_matrix.mark_shallow(dim, evidence=f"grep: {pattern}")
-                    hard_coverage = coverage_matrix.to_report()
-
-                    if len(self._gate_evidence_findings()) > 0 and not hard_coverage.is_sufficient and self._hard_coverage_block_count < 3:
-                        self._hard_coverage_block_count += 1
-                        try:
-                            await self.emit_event(
-                                "warning",
-                                f"⚠️ 覆盖率不足：{hard_coverage.covered_count}/10，"
-                                f"D1/D2/D3 必须全部覆盖，要求补漏后再完成（第{self._hard_coverage_block_count}次拦截，最多3次）"
-                            )
-                        except Exception:
-                            logger.warning("Failed to emit coverage warning event")
-                        all_gaps = hard_coverage.gaps()
-                        gap_detail = "\n".join(f"  - {g}" for g in all_gaps)
-
-                        # 根据缺口数量计算建议的 Agent 数量和任务拆分
-                        gap_count = len(all_gaps)
-                        if gap_count <= 1:
-                            agent_plan = "调度 **1 个** Analysis Agent（20 turns），集中处理所有未覆盖维度。"
-                            task_split = [all_gaps]
-                        elif gap_count <= 3:
-                            agent_plan = f"调度 **2 个** Analysis Agent（各 20 turns），分工处理 {gap_count} 个维度。"
-                            split_point = gap_count // 2 + gap_count % 2
-                            task_split = [all_gaps[:split_point], all_gaps[split_point:]]
-                        else:
-                            agent_plan = f"调度 **3 个** Analysis Agent（各 20 turns），分工处理 {gap_count} 个维度。"
-                            third = gap_count // 3
-                            remainder = gap_count % 3
-                            s1 = third + remainder
-                            s2 = s1 + third
-                            task_split = [all_gaps[:s1], all_gaps[s1:s2], all_gaps[s2:]]
-
-                        # 生成具体的调度指令
-                        dispatch_instructions = []
-                        for group in task_split:
-                            if not group:
-                                continue
-                            dim_list = ", ".join(group)
-                            dispatch_instructions.append(
-                                f'```json\n{{"agent": "analysis", "task": "深度审计以下安全维度: {dim_list}。'
-                                "请使用 read_file 读取相关代码，使用 search_code 搜索危险函数，"
-                                "使用 semgrep_scan 进行精确扫描。每个维度至少找到 1 个 Sink 并追踪数据流。"
-                                f'", "context": "补漏轮次: 第{self._hard_coverage_block_count}轮, 重点维度: {dim_list}"}}\n```'
-                            )
-
-                        dispatch_examples = "\n\n".join(dispatch_instructions)
-
-                        self._conversation_history.append({
-                            "role": "user",
-                            "content": (
-                                f"⚠️ **覆盖率门禁拦截（第{self._hard_coverage_block_count}/5次）**: "
-                                f"当前覆盖率 {hard_coverage.covered_count}/10，未达标。\n\n"
-                                f"未覆盖维度（共 {gap_count} 个）:\n{gap_detail}\n\n"
-                                f"📊 **调度计划**: {agent_plan}\n\n"
-                                f"**请按以下方式调度（可以使用批量并行调度）**:\n\n{dispatch_examples}\n\n"
-                                "不允许在覆盖率未达标时直接 finish。"
-                            ),
-                        })
-                        continue
-                    elif len(self._gate_evidence_findings()) > 0 and not hard_coverage.is_sufficient and self._hard_coverage_block_count >= 3:
-                        logger.warning(
-                            f"Coverage gate bypassed after {self._hard_coverage_block_count} blocks: "
-                            f"{hard_coverage.covered_count}/10 covered"
-                        )
-                        try:
-                            await self.emit_event("warning", "覆盖率未达标但已超过最大拦截次数，允许完成审计")
-                        except Exception:
-                            pass
-                        # 标记安全阀放行，供 AgentResult.metadata 使用
-                        self._coverage_bypassed = True
-                        self._coverage_bypass_info = self._build_coverage_bypass_info(
-                            reason="coverage_gate_max_blocks_exceeded",
-                            covered_count=hard_coverage.covered_count,
-                            total_dimensions=10,
-                            gaps=hard_coverage.gaps(),
-                            block_count=self._hard_coverage_block_count,
-                        )
-                        # R6: 记录覆盖率兜底原因
-                        self._record_gate_observation(
-                            "coverage_gate",
-                            f"覆盖率 {hard_coverage.covered_count}/10 未达标，"
-                            f"连续拦截 {self._hard_coverage_block_count} 次后放行",
-                        )
-
-                    # 🔥 LLM 决定完成审计（已通过门禁或无发现）
+                    # 🔥 LLM 决定完成审计（已通过验证门禁或无发现）
                     await self.emit_llm_decision("完成审计", "LLM 判断审计已充分完成")
                     await self.emit_llm_complete(
                         f"编排完成，发现 {len(self._all_findings)} 个漏洞",
@@ -2776,32 +2636,18 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
             # 耗尽退出时兜底候选不落库、output_floor 违规不置 coverage_bypassed。
             await self._finalize_output_floor_gate()
 
-            # 🔥 覆盖率兜底检查：20轮耗尽时安全阀可能未触发，需在此兜底
-            # （条件保持 _all_findings 真值：recon 线索在场时仍进入评估，
-            # 评估口径由 _evaluate_current_coverage 内部排除 recon）
-            if not self._coverage_bypassed and self._all_findings:
+            # 覆盖率仅作参考统计：不再拦截/强制降级；写入 metadata 供报告/展示参考。
+            if not self._coverage_bypass_info:
                 final_coverage = self._evaluate_current_coverage()
-                if not final_coverage.is_sufficient:
-                    self._coverage_bypassed = True
-                    self._coverage_bypass_info = self._build_coverage_bypass_info(
-                        reason="orchestrator_max_iterations_exhausted",
-                        covered_count=final_coverage.covered_count,
-                        total_dimensions=10,
-                        gaps=final_coverage.gaps,
-                        block_count=self._hard_coverage_block_count,
-                    )
-                    logger.warning(
-                        f"[Orchestrator] Coverage insufficient ({final_coverage.covered_count}/10) "
-                        f"after {self._iteration} iterations, marking as coverage_bypassed"
-                    )
-                    try:
-                        await self.emit_event("warning",
-                            f"⚠️ 审计轮次已耗尽，覆盖率 {final_coverage.covered_count}/10 未达标，标记为覆盖率不足完成"
-                        )
-                    except Exception:
-                        pass
+                self._coverage_bypass_info = self._build_coverage_bypass_info(
+                    reason="coverage_reference",
+                    covered_count=final_coverage.covered_count,
+                    total_dimensions=10,
+                    gaps=final_coverage.gaps,
+                    block_count=self._hard_coverage_block_count,
+                )
 
-            # T6 扩展（REQ-VC-2）：主循环退出（轮次/覆盖率耗尽）路径不经过任何验证门禁——
+            # T6 扩展（REQ-VC-2）：主循环退出（轮次耗尽）路径不经过任何验证门禁——
             # 直接在此收尾前程序化补验一次未验证 finding，杜绝"全量零证据收尾"。
             # 生产回归 ec0985ad 证实该路径现实存在（analysis 3 轮后轮次耗尽 → 5 finding 全零证据）。
             try:
@@ -3322,7 +3168,7 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
         """调度轮 OpenAI tools 定义：三函数与文本协议 Action 一一对应。
 
         不传 tool_choice：模型可自由选择工具或文本（温和约束，避免强推导致
-        模型混乱）；finish 无参数，现有 finish 门禁链（沙箱证据/覆盖率等）不变。
+        模型混乱）；finish 无参数，现有 finish 门禁链（沙箱证据等）不变。
         """
         return [
             {
@@ -3361,8 +3207,8 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
                 "function": {
                     "name": "finish",
                     "description": (
-                        "完成审计并收尾。仅在审计覆盖充分、发现均已处理后调用；"
-                        "系统仍会执行验证证据/覆盖率门禁检查。"
+                        "完成审计并收尾。仅在发现均已处理后调用；"
+                        "系统仍会执行验证证据门禁检查。"
                     ),
                     "parameters": {"type": "object", "properties": {}},
                 },
@@ -3652,8 +3498,6 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
         dispatch_count = self._dispatched_tasks.get(agent_name, 0)
         # 调度上限（P12 Wave3：抽 settings 共享常量，默认 3；3→5 实测
         # +0.63~1.34M token 且 1800s 默认预算下第 5 次大概率被拒发）。
-        # 覆盖率门禁的"3 次拦截后自动放行"由 _hard_coverage_block_count
-        # 独立控制，不提升调度上限。
         from app.core.config import settings as _settings
 
         max_dispatch = int(getattr(_settings, "LLM_MAX_DISPATCH_PER_AGENT", 3))
@@ -3669,7 +3513,7 @@ Action Input: {"agent": "verification", "task": "验证 SSRF 漏洞", "context":
 
 你已经调度 analysis Agent {dispatch_count} 次。Analysis 强制总结未按要求产出任何候选或书面豁免（**产出下限违规**），Semgrep 静态扫描兜底也没有可落库的发现。
 
-请直接使用 finish 操作结束审计。任务将按**覆盖不足（completed_with_gaps）**收口，报告中会呈现"分析未按要求产出候选"。
+请直接使用 finish 操作结束审计。任务将按**产出下限违规（completed_with_gaps）**收口，报告中会呈现"分析未按要求产出候选"。
 
 当前已收集的发现数量: {len(self._all_findings)}"""
                 if self._output_floor_violated and fallback_added > 0:
@@ -3691,9 +3535,6 @@ Action Input: {{"agent": "verification", "task": "验证 {fallback_added} 个 Se
 当前已收集的发现数量: {len(self._all_findings)}"""
                 # 未违规，或违规信号粘滞但后续轮次已产出可验证发现（closeout
                 # 返回 False 且本轮无新增兜底）：维持历史自动放行语义
-                if self._hard_coverage_block_count < 3:
-                    self._hard_coverage_block_count = 3
-                    logger.info(f"[Orchestrator] Analysis dispatched {dispatch_count} times, auto-bypassing coverage gate")
                 fallback_note = ""
                 if fallback_added:
                     fallback_note = (
@@ -3705,22 +3546,22 @@ Action Input: {{"agent": "verification", "task": "验证 {fallback_added} 个 Se
 你已经调度 {agent_name} Agent {dispatch_count} 次了。
 
 如果之前的调度没有返回有用的结果，请考虑：
-1. 直接使用 finish 操作结束审计并汇总已有发现（覆盖率门禁已自动放行）
+1. 直接使用 finish 操作结束审计并汇总已有发现
 2. 提供更具体的任务描述
 
 当前已收集的发现数量: {len(self._all_findings)}
-注意：覆盖率门禁已自动放行，你可以直接 finish。
+你可以直接 finish。
 {"（提示：低置信可疑点也应作为候选（needs_verification=true）计入产出并交沙箱验证，不要因为 Analysis 没有给出'确认漏洞'就反复重派——候选本身就是有效产出。）" if agent_name == "analysis" else ""}{fallback_note}"""
             return f"""## ⚠️ 重复调度警告
 
 你已经调度 {agent_name} Agent {dispatch_count} 次了。
 
 如果之前的调度没有返回有用的结果，请考虑：
-1. 直接使用 finish 操作结束审计并汇总已有发现（覆盖率门禁已自动放行）
+1. 直接使用 finish 操作结束审计并汇总已有发现
 2. 提供更具体的任务描述
 
 当前已收集的发现数量: {len(self._all_findings)}
-注意：覆盖率门禁已自动放行，你可以直接 finish。"""
+你可以直接 finish。"""
 
         self._dispatched_tasks[agent_name] = dispatch_count + 1
 
@@ -4005,7 +3846,7 @@ Action Input: {{"agent": "verification", "task": "验证 {fallback_added} 个 Se
 
                 # Task 11 (finding-output-floor): Analysis 强制总结产出下限信号
                 # （Task 10 data.output_floor_violated）粘滞摄入，max_dispatch/
-                # finish 门禁据此决定兜底落库与覆盖不足收口。
+                # finish 门禁据此决定兜底落库与产出下限收口。
                 if agent_name == "analysis":
                     self._ingest_analysis_floor_signal(data)
 
@@ -4584,7 +4425,7 @@ Action Input: {{"agent": "verification", "task": "验证 {fallback_added} 个 Se
             if has_real_attempt:
                 normalized["verification_status"] = "static_confirmed"
                 normalized["verdict"] = "static_confirmed"
-                normalized["is_verified"] = True
+                normalized["is_verified"] = False  # 2026-12-30：静态候选不再计为已确认
                 if verdict_raw == "confirmed":
                     self._append_verification_note(
                         normalized,

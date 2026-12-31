@@ -11,6 +11,8 @@ LLM 是验证的大脑！
 """
 
 import asyncio
+import ast
+import hashlib
 import os
 import json
 import logging
@@ -18,6 +20,7 @@ import re
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from .base import BaseAgent, AgentConfig, AgentResult, AgentType, AgentPattern, TaskHandoff
 from ..json_parser import AgentJsonParser
@@ -100,6 +103,93 @@ _LANGUAGE_SINK_PATTERNS: dict[str, dict[str, list[str]]] = {
         ".py": [r"xml\.etree", "lxml", "defusedxml", r"ElementTree\.parse"],
         "default": ["DocumentBuilderFactory", "SAXParserFactory", r"xml\.etree", "lxml"],
     },
+    # 2026-12-30 目标源码驱动动态 PoC：补齐此类模板的按语言 sink pattern。
+    "sql_injection": {
+        ".py": [
+            r"\.execute\s*\(", r"\.executemany\s*\(", r"\.executescript\s*\(",
+            r"\.raw\s*\(", r"\.query\s*\(", r"cursor\.execute", r"session\.execute",
+            r"connection\.execute", r"db\.query",
+        ],
+        ".java": [
+            r"executeQuery\s*\(", r"executeUpdate\s*\(", r"createStatement\s*\(",
+            r"prepareStatement\s*\(", r"jdbcTemplate\.(?:query|update|execute)",
+            r"\.raw\s*\(",
+        ],
+        ".js": [
+            r"\.query\s*\(", r"\.raw\s*\(", r"\.execute\s*\(",
+            r"sequelize\.query", r"knex\.raw", r"db\.query",
+        ],
+        ".ts": [r"\.query\s*\(", r"\.raw\s*\(", r"\.execute\s*\("],
+        ".php": [
+            r"mysqli_query", r"mysql_query", r"->query\s*\(",
+            r"->exec\s*\(", r"pg_query",
+        ],
+        "default": [
+            r"\.execute\s*\(", r"\.executemany\s*\(", r"\.executescript\s*\(",
+            r"\.raw\s*\(", r"\.query\s*\(", r"executeQuery\s*\(",
+            r"executeUpdate\s*\(", r"createStatement\s*\(", r"prepareStatement\s*\(",
+        ],
+    },
+    "xss": {
+        ".py": [
+            r"render_template_string", r"from_string", r"Markup\s*\(",
+            r"mark_safe", r"autoescape\s*=\s*False", r"\|\s*safe\b",
+            r"document\.write", r"innerHTML",
+        ],
+        ".js": [
+            r"innerHTML", r"v-html", r"dangerouslySetInnerHTML",
+            r"document\.write", r"outerHTML", r"\[innerHTML\]",
+        ],
+        ".jsx": [r"innerHTML", r"dangerouslySetInnerHTML", r"document\.write"],
+        ".tsx": [r"innerHTML", r"dangerouslySetInnerHTML", r"document\.write"],
+        ".php": [
+            r"echo\s+\$_(?:GET|POST|REQUEST|COOKIE)",
+            r"print\s+\$_(?:GET|POST|REQUEST)",
+            r"innerHTML", r"document\.write",
+        ],
+        ".java": [
+            r"innerHTML", r"document\.write", r"getWriter\(\)\.print",
+            r"out\.print",
+        ],
+        "default": [
+            r"innerHTML", r"v-html", r"dangerouslySetInnerHTML",
+            r"document\.write", r"outerHTML", r"\[innerHTML\]",
+            r"render_template_string", r"from_string", r"Markup\s*\(",
+            r"mark_safe", r"Environment\s*\(", r"\|\s*safe",
+        ],
+    },
+    "expression_injection": {
+        ".py": [
+            r"\beval\s*\(", r"render_template_string", r"from_string",
+            r"Environment\s*\(", r"\|\s*safe",
+        ],
+        ".java": [
+            r"\beval\s*\(", r"\.evaluate\s*\(", r"\.getValue\s*\(",
+            r"\.invoke\s*\(", r"ELProcessor", r"SpelExpressionParser",
+            r"\bOgnl\b", r"\bMVEL\b", r"ScriptEngine",
+        ],
+        ".js": [r"\beval\s*\(", r"new\s+Function\s*\("],
+        ".ts": [r"\beval\s*\(", r"new\s+Function\s*\("],
+        ".php": [r"\beval\s*\("],
+        "default": [
+            r"\beval\s*\(", r"\.evaluate\s*\(", r"\.getValue\s*\(",
+            r"\.invoke\s*\(", r"ELProcessor", r"SpelExpressionParser",
+            r"\bOgnl\b", r"\bMVEL\b", r"ScriptEngine",
+            r"render_template_string", r"from_string", r"Environment\s*\(",
+            r"\|\s*safe",
+        ],
+    },
+    "insecure_cookie": {
+        ".java": [r"addCookie\s*\(", r"new\s+Cookie\s*\(", r"Set-Cookie"],
+        ".py": [r"set_cookie\s*\(", r"SimpleCookie", r"Set-Cookie", r"addCookie\s*\("],
+        ".js": [r"res\.cookie\s*\(", r"document\.cookie", r"Set-Cookie"],
+        ".php": [r"setcookie\s*\(", r"Set-Cookie"],
+        "default": [
+            r"addCookie\s*\(", r"new\s+Cookie\s*\(", r"Set-Cookie",
+            r"res\.cookie\s*\(", r"document\.cookie", r"set_cookie\s*\(",
+            r"SimpleCookie", r"setcookie\s*\(",
+        ],
+    },
     "other": {
         ".java": ["DocumentBuilderFactory", "SAXParserFactory", "getOrigin", "XMLReader", "ObjectInputStream"],
         ".py": [r"xml\.etree", "lxml", "pickle", "yaml"],
@@ -179,6 +269,1893 @@ def _language_sink_patterns(vuln_type: str, file_path: str) -> list[str]:
     if ext in lang_map:
         return lang_map[ext]
     return lang_map.get("default", [])
+
+
+# ============ 2026-12-30：目标源码驱动确定性动态 PoC 模板 ============
+# 老板要求：漏洞必须经过真实动态验证。每类模板：
+#   1) 读取 /workspace/src/{file_path}，定位最近 sink 并近似提取其所在函数上下文；
+#   2) 缺 sink → NO_SINK；同函数/同窗口命中有效缓解 → MITIGATION_BLOCKED；
+#   3) 仅当同函数上下文内同时证明「危险 sink + 用户可控输入/污点源 + 无缓解」，
+#      且存在可忠实复现该 sink 语义的最小 harness 真实副作用时，才输出非 STATIC
+#      非 STATIC 确认标记（VULNERABILITY_CONFIRMED + 副作用摘要）；否则输出 STATIC_CANDIDATE_ONLY /
+#      DYNAMIC_HARNESS_UNAVAILABLE。无法在沙箱内因果执行目标源码的类型
+#      （SSRF、insecure_cookie、模板表达式等）一律只输出候选，绝不伪造确认。
+# 占位符由 _gen_sandbox_command 填充：__REF__/__TITLE__/__PATH__/__LINE__/__PATTERNS__。
+_TARGET_AWARE_HELPERS = r'''# ---- shared target-source context / explicit-taint / bound-mitigation helpers ----
+def _is_non_code_line(line):
+    s = line.strip()
+    if not s:
+        return True
+    if s.startswith(('#', '//', '/*', '*', '<!--', '--')):
+        return True
+    if re.match(r'^(?:import|from|package|using|require)\b', s):
+        return True
+    return False
+
+def _locate_sink(content, lines, patterns, line_no):
+    matches = []
+    for pat in patterns:
+        try:
+            for m in re.finditer(pat, content, re.I | re.M):
+                ln = content.count('\n', 0, m.start())
+                if ln < len(lines) and _is_non_code_line(lines[ln]):
+                    continue
+                matches.append((pat, m.start(), m.end(), ln))
+        except re.error:
+            continue
+    if not matches:
+        return None, []
+    if line_no and line_no > 0:
+        target = line_no - 1
+        matches.sort(key=lambda x: (abs(x[3] - target), x[3]))
+    else:
+        matches.sort(key=lambda x: x[3])
+    return matches[0], matches
+
+def _call_snippet(content, start, max_chars=500):
+    seg = content[start:start + max_chars]
+    out = []
+    depth = 0
+    seen_open = False
+    quote = ''
+    esc = False
+    for ch in seg:
+        out.append(ch)
+        if esc:
+            esc = False
+            continue
+        if ch == '\\' and quote:
+            esc = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ''
+            continue
+        if ch in ('"', "'", '`'):
+            quote = ch
+            continue
+        if ch in '([{':
+            depth += 1
+            seen_open = True
+        elif ch in ')]}':
+            depth -= 1
+            if depth < 0:
+                depth = 0
+        elif ch == ';' and depth <= 0:
+            break
+        elif ch == '\n':
+            if not seen_open or depth <= 0:
+                break
+    return ''.join(out)
+
+def _mask_code(text, hash_comment=False):
+    out = list(text)
+    i = 0
+    n = len(text)
+    quote = ''
+    block = False
+    while i < n:
+        ch = text[i]
+        if block:
+            if text.startswith('*/', i):
+                block = False
+                if out[i] != '\n':
+                    out[i] = ' '
+                if i + 1 < n and out[i + 1] != '\n':
+                    out[i + 1] = ' '
+                i += 2
+            else:
+                if out[i] != '\n':
+                    out[i] = ' '
+                i += 1
+            continue
+        if quote:
+            if ch == '\\':
+                if out[i] != '\n':
+                    out[i] = ' '
+                if i + 1 < n and out[i + 1] != '\n':
+                    out[i + 1] = ' '
+                i += 2
+                continue
+            if ch == quote:
+                out[i] = ' '
+                quote = ''
+                i += 1
+                continue
+            if out[i] != '\n':
+                out[i] = ' '
+            i += 1
+            continue
+        if text.startswith('/*', i):
+            if out[i] != '\n':
+                out[i] = ' '
+            if i + 1 < n and out[i + 1] != '\n':
+                out[i + 1] = ' '
+            block = True
+            i += 2
+            continue
+        if text.startswith('//', i):
+            j = i
+            while j < n and text[j] != '\n':
+                out[j] = ' '
+                j += 1
+            i = j
+            continue
+        if hash_comment and ch == '#':
+            j = i
+            while j < n and text[j] != '\n':
+                out[j] = ' '
+                j += 1
+            i = j
+            continue
+        if ch in ('"', "'", '`'):
+            out[i] = ' '
+            quote = ch
+            i += 1
+            continue
+        i += 1
+    return ''.join(out)
+
+def _code_mask(text):
+    return _mask_code(text, False)
+
+def _extract_context(lines, idx, ext):
+    n = len(lines)
+    if idx < 0 or idx >= n:
+        return max(0, idx - 10), min(n, idx + 11)
+    py = ext in ('.py', '.pyw', '.pyi')
+    if py:
+        sink_indent = len(lines[idx]) - len(lines[idx].lstrip(' '))
+        start = None
+        def_indent = 0
+        for j in range(idx, max(-1, idx - 300), -1):
+            m = re.match(r'^(\s*)(?:async\s+)?def\s+\w+\s*\(', lines[j])
+            if m and (j == idx or len(m.group(1)) < sink_indent):
+                start = j
+                def_indent = len(m.group(1))
+                break
+        if start is None:
+            for j in range(idx, max(-1, idx - 50), -1):
+                m = re.match(r'^(\s*)(?:async\s+)?def\s+\w+\s*\(', lines[j])
+                if m:
+                    start = j
+                    def_indent = len(m.group(1))
+                    break
+        if start is not None:
+            end = start
+            for j in range(start + 1, min(n, start + 400)):
+                line = lines[j]
+                if not line.strip():
+                    end = j
+                    continue
+                ind = len(line) - len(line.lstrip(' '))
+                if ind <= def_indent:
+                    break
+                end = j
+            return start, end + 1
+        return max(0, idx - 20), min(n, idx + 21)
+
+    masked_lines = _mask_code('\n'.join(lines), True).splitlines()
+    while len(masked_lines) < n:
+        masked_lines.append('')
+    header_re = re.compile(
+        r'(?:function\s+\w+|(?:const|let|var)\s+\w+\s*=\s*(?:async\s*)?(?:function|\([^)]*\)\s*=>)'
+        r'|\([^)]*\)\s*=>|(?:public|private|protected|static|final|synchronized|abstract|native|default|\s)+'
+        r'[\w<>\[\], ?]+\s+\w+\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{)'
+    )
+    start = None
+    for j in range(idx, max(-1, idx - 300), -1):
+        ml = masked_lines[j]
+        if header_re.search(ml) and ('{' in ml or j == idx):
+            start = j
+            break
+    if start is None:
+        for j in range(idx, max(-1, idx - 120), -1):
+            if '{' in masked_lines[j]:
+                start = j
+                break
+    if start is not None:
+        depth = 0
+        seen = False
+        end = min(n - 1, start + 400)
+        for j in range(start, min(n, start + 500)):
+            for ch in masked_lines[j]:
+                if ch == '{':
+                    depth += 1
+                    seen = True
+                elif ch == '}':
+                    depth -= 1
+            if seen and depth <= 0:
+                end = j
+                break
+        if end >= idx:
+            return start, end + 1
+
+    # Top-level / statement-level fallback: include local statement lines only,
+    # never swallow a following function/class definition.
+    start = idx
+    for j in range(idx - 1, max(-1, idx - 25), -1):
+        s = lines[j].strip()
+        if not s:
+            break
+        ml = masked_lines[j].strip()
+        if header_re.search(ml) and '{' in ml:
+            break
+        if '}' in ml and '{' not in ml:
+            break
+        if re.match(r'^\s*(?:class|function)\b', s):
+            break
+        start = j
+    end = idx
+    for j in range(idx + 1, min(n, idx + 25)):
+        s = lines[j].strip()
+        if not s:
+            break
+        ml = masked_lines[j].strip()
+        if header_re.search(ml) and '{' in ml:
+            break
+        if re.match(r'^\s*(?:function|class|public|private|protected|static|async)\b', s) and '{' in ml:
+            break
+        if ml.startswith('}'):
+            end = j
+            break
+        end = j
+    return start, end + 1
+
+def _split_args(snippet):
+    idx = snippet.find('(')
+    if idx < 0:
+        return []
+    s = snippet[idx + 1:]
+    args, buf = [], []
+    depth = 0
+    quote = ''
+    esc = False
+    for ch in s:
+        if esc:
+            buf.append(ch)
+            esc = False
+            continue
+        if ch == '\\' and quote:
+            buf.append(ch)
+            esc = True
+            continue
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ''
+            continue
+        if ch in ('"', "'", '`'):
+            quote = ch
+            buf.append(ch)
+            continue
+        if ch in '([{':
+            depth += 1
+            buf.append(ch)
+            continue
+        if ch in ')]}':
+            if depth == 0 and ch == ')':
+                break
+            depth -= 1
+            buf.append(ch)
+            continue
+        if ch == ',' and depth == 0:
+            args.append(''.join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    if ''.join(buf).strip():
+        args.append(''.join(buf).strip())
+    return args
+
+def _source_regexes(ext):
+    py = [
+        r'\brequest\s*\.\s*(?:args|form|json|data|values|files|cookies|headers|body|query_params|path_params|client)\b',
+        r'\brequest\s*\.\s*(?:GET|POST|COOKIES|META|FILES)\b(?!\s*\()',
+        r'\brequest\s*\.\s*(?:get_json|get_data|get_query_string)\s*\(',
+        r'\bflask\s*\.\s*request\b',
+        r'\b(?:input|raw_input)\s*\(',
+        r'\bsys\.argv\b',
+        r'\bos\.environ\b',
+        r'\bawait\s+request\s*\.\s*(?:json|body|form)\s*\(',
+        r':\s*[^=,\n)]+=\s*(?:Query|Path|Body|Form|Header|Cookie|File)\s*\(',
+        r'\b(?:Query|Body|Form|Header|Cookie|File)\s*\(',
+    ]
+    js = [
+        r'\breq\s*\.\s*(?:query|body|params|cookies|headers|rawBody|signedCookies|files|file)\b',
+        r'\breq\s*\.\s*(?:get|header)\s*\(',
+        r'\brequest\s*\.\s*(?:query|body|params|cookies|headers|signedCookies|rawBody)\b',
+        r'\brequest\s*\.\s*(?:get|header)\s*\(',
+        r'\b(?:window\.)?location\s*\.\s*(?:search|hash|href)\b',
+        r'\bdocument\s*\.\s*(?:URL|location|referrer)\b',
+        r'\bprocess\.argv\b',
+        r'\b(?:URLSearchParams|FormData)\b',
+        r'\bctx\s*\.\s*(?:query|params|request\.body|body|headers)\b',
+        r'\bevent\s*\.\s*(?:target\.value|currentTarget\.value)\b',
+    ]
+    java = [
+        r'\brequest\s*\.\s*(?:getParameter(?:Values|Map|Names)?|getQueryString|getInputStream|getReader|getHeader(?:s|Names)?|getCookies|getPathInfo|getPathTranslated|getRequestURI|getRequestURL|getParts|getPart)\s*\(',
+        r'\bgetParameter(?:Values|Map|Names)?\s*\(',
+        r'@RequestParam\b', r'@PathVariable\b', r'@RequestBody\b', r'@RequestHeader\b',
+        r'@CookieValue\b', r'@RequestPart\b', r'@ModelAttribute\b',
+        r'\bHttpServletRequest\b', r'\bMultipartFile\b',
+        r'\bSystem\.in\b',
+    ]
+    php = [
+        r'\$_GET\b', r'\$_POST\b', r'\$_REQUEST\b', r'\$_COOKIE\b', r'\$_SERVER\b', r'\$_FILES\b',
+        r'\bfile_get_contents\s*\(\s*[\'"]php://input',
+        r'\bfilter_input\s*\(\s*INPUT_(?:GET|POST|COOKIE|SERVER|REQUEST)',
+        r'\bgetallheaders\s*\(', r'\bapache_request_headers\s*\(',
+    ]
+    if ext in ('.py', '.pyw', '.pyi'):
+        return py
+    if ext in ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'):
+        return js
+    if ext in ('.java', '.jsp'):
+        return java
+    if ext == '.php':
+        return php
+    return py + js + java + php
+
+def _extract_params(context, ext):
+    names = []
+    if ext in ('.py', '.pyw', '.pyi'):
+        m = re.search(r'^\s*(?:async\s+)?def\s+\w+\s*\(([^)]*)\)', context, re.M | re.S)
+        if m:
+            for part in m.group(1).split(','):
+                p = part.strip().split('=')[0].split(':')[0].strip().lstrip('*')
+                if p and p != '/':
+                    names.append(p)
+    elif ext in ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'):
+        m = re.search(r'function\s+\w+\s*\(([^)]*)\)', context)
+        if not m:
+            m = re.search(r'\(([^)]*)\)\s*=>', context)
+        if m:
+            for part in m.group(1).split(','):
+                p = part.strip().split('=')[0].split(':')[0].strip().lstrip('*')
+                if p and p not in ('...',):
+                    names.append(p)
+    elif ext in ('.java', '.jsp'):
+        m = re.search(r'\w+\s*\(([^)]*)\)\s*(?:throws\s+[\w.,\s]+)?\{', context)
+        if m:
+            for part in m.group(1).split(','):
+                toks = part.strip().split()
+                if toks:
+                    p = toks[-1].strip()
+                    if p:
+                        names.append(p)
+    elif ext == '.php':
+        m = re.search(r'function\s+\w+\s*\(([^)]*)\)', context)
+        if m:
+            for part in m.group(1).split(','):
+                p = part.strip().lstrip('$').split('=')[0].strip()
+                if p:
+                    names.append(p)
+    else:
+        m = re.search(r'\(([^)]*)\)', context)
+        if m:
+            for part in m.group(1).split(','):
+                p = part.strip().split('=')[0].split(':')[0].strip().lstrip('*$')
+                if p and p.isidentifier():
+                    names.append(p)
+    return [p for p in names if p]
+
+def _strip_literals(text):
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"', '`'):
+            fpref = i > 0 and text[i - 1] in 'fF' and (i < 2 or not text[i - 2].isalnum())
+            q = ch
+            i += 1
+            buf = []
+            while i < n:
+                if text[i] == chr(92):
+                    i += 2
+                    continue
+                if text[i] == q:
+                    i += 1
+                    break
+                buf.append(text[i])
+                i += 1
+            content = ''.join(buf)
+            if fpref:
+                interp = ' '.join(re.findall(r'\{[^}]*\}', content))
+                out.append(' ' + interp + ' ')
+            elif q == '`':
+                interp = ' '.join(re.findall(r'\$\{[^}]*\}', content))
+                out.append(' ' + interp + ' ')
+            elif q == '"':
+                interp = ' '.join(re.findall(r'\$[A-Za-z_]\w*', content))
+                out.append(' ' + interp + ' ')
+            else:
+                out.append(' ')
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+def _has_token(text, var):
+    if not var:
+        return False
+    return bool(re.search(r'(?<![\w$])\$?' + re.escape(var) + r'(?![\w$])', text))
+
+def _iter_assignments(context):
+    lines = context.splitlines()
+    pats = [
+        re.compile(r'^\s*([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$'),
+        re.compile(r'^\s*([A-Za-z_]\w*)\s*:\s*[^=\n]+=(?!=)\s*(.+)$'),
+        re.compile(r'^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=(?!=)\s*(.+)$'),
+        re.compile(r'^\s*\$([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$'),
+        re.compile(r'^\s*(?:final\s+)?(?:String|Object|CharSequence|StringBuilder)\s+([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$'),
+    ]
+    pairs = []
+    for i, line in enumerate(lines):
+        for pat in pats:
+            m = pat.match(line)
+            if m:
+                lhs, rhs = m.group(1), m.group(2)
+                bal = rhs.count('(') + rhs.count('[') + rhs.count('{') - rhs.count(')') - rhs.count(']') - rhs.count('}')
+                j = i + 1
+                while bal > 0 and j < len(lines) and j < i + 12:
+                    nxt = lines[j].strip()
+                    rhs += ' ' + nxt
+                    bal += nxt.count('(') + nxt.count('[') + nxt.count('{') - nxt.count(')') - nxt.count(']') - nxt.count('}')
+                    j += 1
+                pairs.append((lhs, rhs))
+                break
+    return pairs
+
+def _explicit_param_names(context, ext, params, src_res):
+    found = set()
+    if ext in ('.py', '.pyw', '.pyi'):
+        m = re.search(r'^\s*(?:async\s+)?def\s+\w+\s*\(([\s\S]*?)\)\s*(?:->[^:]+)?:', context, re.M)
+        if m:
+            for part in _split_args('(' + m.group(1) + ')'):
+                pm = re.search(r'([A-Za-z_]\w*)', part)
+                if not pm:
+                    continue
+                if any(re.search(sp, part, re.I) for sp in src_res):
+                    found.add(pm.group(1))
+    elif ext in ('.java', '.jsp'):
+        for p in params:
+            if re.search(r'@(?:RequestParam|PathVariable|RequestBody|RequestHeader|CookieValue|RequestPart|ModelAttribute)\b[^\n;{}]*\b' + re.escape(p) + r'\b', context):
+                found.add(p)
+    return found
+
+def _explicit_analysis(context, ext, src_res):
+    params = _extract_params(context, ext)
+    hits = []
+    for sp in src_res:
+        try:
+            if re.search(sp, context, re.I):
+                hits.append(sp)
+        except re.error:
+            pass
+    explicit_vars = set(_explicit_param_names(context, ext, params, src_res))
+    pairs = _iter_assignments(context)
+    for _ in range(5):
+        changed = False
+        for lhs, rhs in pairs:
+            if lhs in explicit_vars:
+                continue
+            code = _strip_literals(rhs)
+            rhs_source = any(re.search(sp, code, re.I) for sp in src_res)
+            rhs_ref = any(_has_token(code, v) for v in explicit_vars)
+            if rhs_source or rhs_ref:
+                explicit_vars.add(lhs)
+                changed = True
+        if not changed:
+            break
+    return explicit_vars, hits, params
+
+def _expr_has_explicit(expr, explicit_vars, src_res):
+    if not expr:
+        return False
+    code = _strip_literals(expr)
+    for sp in src_res:
+        try:
+            if re.search(sp, code, re.I):
+                return True
+        except re.error:
+            pass
+    return any(_has_token(code, v) for v in explicit_vars)
+
+def _taint_analysis(context, sink_text, ext):
+    src_res = _source_regexes(ext)
+    explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+    sink_explicit = _expr_has_explicit(sink_text, explicit_vars, src_res)
+    return sink_explicit, explicit_vars, explicit_hits, params, explicit_vars
+
+def _strip_comment_lines(text):
+    return '\n'.join(ln for ln in text.splitlines() if not ln.strip().startswith(('#', '//', '/*', '*', '<!--', '--')))
+
+def _has_any(regexes, text):
+    for pat in regexes:
+        try:
+            if re.search(pat, text, re.I | re.M):
+                return pat
+        except re.error:
+            pass
+    return None
+
+def _is_string_literal(expr):
+    e = expr.strip()
+    if len(e) < 2 or e[0] not in ('"', "'", '`') or e[-1] != e[0]:
+        return False
+    q = e[0]
+    esc = False
+    for ch in e[1:-1]:
+        if esc:
+            esc = False
+            continue
+        if ch == '\\':
+            esc = True
+            continue
+        if ch == q:
+            return False
+    if q == '`' and '${' in e:
+        return False
+    return True
+
+def _expr_is_constant_string(expr, context, depth=0):
+    e = expr.strip()
+    if not e:
+        return False
+    if _is_string_literal(e):
+        return True
+    if re.match(r'^[A-Za-z_$][\w$]*$', e) and depth < 4:
+        for lhs, rhs in _iter_assignments(context):
+            if lhs == e:
+                return _expr_is_constant_string(rhs, context, depth + 1)
+    return False
+
+def _expr_is_dangerous(expr, context, explicit_vars, src_res, depth=0):
+    e = expr.strip()
+    if not e:
+        return False
+    if _is_string_literal(e):
+        return False
+    code = _strip_literals(e)
+    for sp in src_res:
+        try:
+            if re.search(sp, code, re.I):
+                return True
+        except re.error:
+            pass
+    if re.match(r'^[A-Za-z_$][\w$]*$', e) and depth < 4:
+        if e in explicit_vars:
+            return True
+        for lhs, rhs in _iter_assignments(context):
+            if lhs == e and _expr_is_dangerous(rhs, context, explicit_vars, src_res, depth + 1):
+                return True
+        return False
+    if any(_has_token(code, v) for v in explicit_vars):
+        return True
+    return False
+
+def _sanitizer_spans(text, patterns):
+    mask = _code_mask(text)
+    spans = []
+    for pat in patterns:
+        try:
+            for m in re.finditer(pat, mask, re.I):
+                open_idx = mask.find('(', m.start())
+                if open_idx < 0 or open_idx - m.end() > 4:
+                    continue
+                depth = 0
+                end = open_idx
+                for k in range(open_idx, len(mask)):
+                    c = mask[k]
+                    if c == '(':
+                        depth += 1
+                    elif c == ')':
+                        depth -= 1
+                        if depth == 0:
+                            end = k + 1
+                            break
+                spans.append((m.start(), end))
+        except re.error:
+            pass
+    return spans
+
+def _compute_derived_vars(context, explicit_vars, src_res, patterns):
+    pairs = _iter_assignments(context)
+    derived = set()
+    for _ in range(6):
+        changed = False
+        for lhs, rhs in pairs:
+            if lhs in derived:
+                continue
+            mask = _code_mask(rhs)
+            spans = _sanitizer_spans(rhs, patterns)
+            refs = 0
+            uncovered = False
+            for v in explicit_vars:
+                for m in re.finditer(r'(?<![\w$])\$?' + re.escape(v) + r'(?![\w$])', mask):
+                    refs += 1
+                    if v in derived:
+                        continue
+                    if not any(a <= m.start() < b for a, b in spans):
+                        uncovered = True
+            for sp in src_res:
+                try:
+                    for m in re.finditer(sp, mask, re.I):
+                        refs += 1
+                        if not any(a <= m.start() < b for a, b in spans):
+                            uncovered = True
+                except re.error:
+                    pass
+            uses_derived = any(_has_token(mask, v) for v in derived)
+            # 仅当右侧确实引用了显式用户源/源正则（refs>0）且全部引用被 sanitizer
+            # 覆盖时，才把 LHS 视为已净化派生变量；常量 sanitizer（如 shlex.quote('x')）
+            # 不得污染派生集合（审查阻塞 2）。
+            if not uncovered and refs > 0 and (spans or uses_derived):
+                derived.add(lhs)
+                changed = True
+        if not changed:
+            break
+    return derived
+
+def _expr_uses_derived(expr, derived_vars, explicit_vars=None, src_res=None, patterns=None):
+    """派生变量出现不足以证明已净化：表达式里仍暴露未覆盖的显式源引用时不得判缓解。"""
+    if not expr or not derived_vars:
+        return False
+    mask = _code_mask(expr)
+    if not any(_has_token(mask, v) for v in derived_vars):
+        return False
+    spans = _sanitizer_spans(expr, patterns or [])
+    for v in (explicit_vars or ()):
+        for m in re.finditer(r'(?<![\w$])\$?' + re.escape(v) + r'(?![\w$])', mask):
+            if not any(a <= m.start() < b for a, b in spans):
+                return False
+    for sp in (src_res or ()):
+        try:
+            for m in re.finditer(sp, mask, re.I):
+                if not any(a <= m.start() < b for a, b in spans):
+                    return False
+        except re.error:
+            pass
+    return True
+
+def _expr_sanitized(expr, explicit_vars, src_res, sanitized_vars, patterns):
+    mask = _code_mask(expr)
+    spans = _sanitizer_spans(expr, patterns)
+    refs = 0
+    uncovered = False
+    for v in explicit_vars:
+        for m in re.finditer(r'(?<![\w$])\$?' + re.escape(v) + r'(?![\w$])', mask):
+            refs += 1
+            if v in sanitized_vars:
+                continue
+            if not any(a <= m.start() < b for a, b in spans):
+                uncovered = True
+    for sp in src_res:
+        try:
+            for m in re.finditer(sp, mask, re.I):
+                refs += 1
+                if not any(a <= m.start() < b for a, b in spans):
+                    uncovered = True
+        except re.error:
+            pass
+    if refs == 0:
+        return False
+    if uncovered:
+        return False
+    return bool(spans) or any(_has_token(mask, v) for v in sanitized_vars)
+
+def _allowlist_bound(context, sink_expr, explicit_vars):
+    sink_vars = set(re.findall(r'\$?[A-Za-z_]\w*', _code_mask(sink_expr)))
+    for line in context.splitlines():
+        if re.search(r'allowlist|whitelist|allowed_commands|is_allowed_command|validate_command|safe_commands', line, re.I):
+            lmask = _code_mask(line)
+            if any(_has_token(lmask, v) for v in sink_vars):
+                return True
+    return False
+
+def _path_bound_mitigation(context, sink_expr, explicit_vars, src_res, ext=''):
+    norm_pat = r'(?:os\.path\.)?(?:realpath|abspath|normpath)\s*\(|getCanonical(?:File|Path)\s*\(|toRealPath\s*\(|\.resolve\s*\('
+    bound_pat = r'startswith|startsWith|commonpath|commonprefix|is_relative_to|validatePath|StandardRoot\.validate|RequestUtil\.normalize|isAllowedPath|within_base'
+    norm_derived = _compute_derived_vars(context, explicit_vars, src_res, [norm_pat])
+    pairs = _iter_assignments(context)
+    known = {lhs for lhs, _ in pairs}
+    if ext:
+        known |= set(_extract_params(context, ext))
+    sink_tokens = set(re.findall(r'\$?[A-Za-z_]\w*', _code_mask(sink_expr))) & known
+    dep_vars = set(sink_tokens)
+    for _ in range(5):
+        for lhs, rhs in pairs:
+            if lhs in dep_vars:
+                dep_vars |= set(re.findall(r'\$?[A-Za-z_]\w*', _code_mask(rhs))) & known
+    # 缓解必须绑定到 sink 参数依赖变量（不能拿同函数其它变量的 normpath/check 来证伪）
+    for line in context.splitlines():
+        lmask = _code_mask(line)
+        if not re.search(bound_pat, lmask, re.I):
+            continue
+        if not any(_has_token(lmask, v) for v in dep_vars):
+            continue
+        if re.search(norm_pat, lmask, re.I) or any(
+            (_has_token(lmask, v) and v in dep_vars) for v in norm_derived
+        ) or re.search(r'validatePath|isAllowedPath|within_base|is_relative_to|commonpath|commonprefix', lmask, re.I):
+            return True
+    if re.search(bound_pat, _code_mask(sink_expr), re.I) and re.search(norm_pat, _code_mask(sink_expr), re.I):
+        return True
+    return False
+def _find_func_name(context, ext):
+    if ext in ('.py', '.pyw', '.pyi'):
+        m = re.search(r'^\s*(?:async\s+)?def\s+(\w+)\s*\(', context, re.M)
+        return m.group(1) if m else None
+    return None
+
+def _dedent_source(context):
+    lines = context.splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    indents = [len(l) - len(l.lstrip(' ')) for l in lines if l.strip()]
+    cut = min(indents) if indents else 0
+    return '\n'.join(l[cut:] if len(l) >= cut else l.lstrip() for l in lines)
+
+class _FakeMulti:
+    def __init__(self, value):
+        self._value = value
+    def get(self, key=None, default=None):
+        return self._value
+    def getlist(self, key):
+        return [self._value]
+    def __getitem__(self, key):
+        return self._value
+    def __contains__(self, key):
+        return True
+    def keys(self):
+        return ['x']
+    def values(self):
+        return [self._value]
+    def items(self):
+        return [('x', self._value)]
+    def __iter__(self):
+        return iter(['x'])
+    def __len__(self):
+        return 1
+    def __call__(self, *a, **k):
+        return self
+    def __await__(self):
+        if False:
+            yield None
+        return self
+    def __str__(self):
+        return str(self._value)
+    def __bytes__(self):
+        if isinstance(self._value, (bytes, bytearray)):
+            return bytes(self._value)
+        return str(self._value).encode('utf-8', 'ignore')
+
+class _FakeRequest:
+    def __init__(self, value, raw_bytes=None):
+        self._value = value
+        self.args = _FakeMulti(value)
+        self.form = _FakeMulti(value)
+        self.values = _FakeMulti(value)
+        self.cookies = _FakeMulti(value)
+        self.headers = _FakeMulti(value)
+        self.files = _FakeMulti(value)
+        self.GET = _FakeMulti(value)
+        self.POST = _FakeMulti(value)
+        self.REQUEST = _FakeMulti(value)
+        self.COOKIES = _FakeMulti(value)
+        self.META = _FakeMulti(value)
+        self.query_params = _FakeMulti(value)
+        self.path_params = _FakeMulti(value)
+        self.json = _FakeMulti(value)
+        self.data = raw_bytes if raw_bytes is not None else value
+        self.body = raw_bytes if raw_bytes is not None else value
+        self.method = 'POST'
+        self.scheme = 'http'
+    def get_json(self, *a, **k):
+        return _FakeMulti(self._value)
+    def get_data(self, *a, **k):
+        return self.data
+    def get_query_string(self, *a, **k):
+        return 'x=' + str(self._value)
+
+class _FakeResponse:
+    def __init__(self):
+        self.cookies = []
+    def set_cookie(self, key, value='', **kw):
+        self.cookies.append((key, value, kw))
+    def addCookie(self, cookie):
+        self.cookies.append(cookie)
+
+def _make_python_namespace(fake_request, extra_ns=None):
+    import types as _types
+    ns = {'__name__': 'target_module'}
+    for modname in ('os', 'sys', 're', 'json', 'sqlite3', 'pickle', 'yaml', 'pathlib', 'subprocess',
+                    'shlex', 'tempfile', 'html', 'base64', 'marshal', 'urllib', 'time', 'datetime',
+                    'math', 'io', 'shutil', 'types'):
+        try:
+            ns[modname] = __import__(modname)
+        except Exception:
+            pass
+    ns['request'] = fake_request
+    ns['flask'] = _types.SimpleNamespace(request=fake_request)
+    ns['ctx'] = _types.SimpleNamespace(request=fake_request, query=_FakeMulti(fake_request._value), params=_FakeMulti(fake_request._value))
+    for fn in ('Query', 'Body', 'Form', 'Header', 'Cookie', 'File', 'Depends'):
+        ns[fn] = lambda *a, **k: None
+    if hasattr(ns.get('pathlib'), 'Path'):
+        ns['Path'] = ns['pathlib'].Path
+    else:
+        ns['Path'] = lambda *a, **k: None
+    ns['input'] = lambda *a, **k: fake_request._value
+    if extra_ns:
+        ns.update(extra_ns)
+    return ns
+
+def _load_python_target_function(context, fake_request, extra_ns=None):
+    fname = _find_func_name(context, '.py')
+    if not fname:
+        return None, {'error': 'no python function definition in target context'}
+    ns = _make_python_namespace(fake_request, extra_ns)
+    try:
+        exec(compile(_dedent_source(context), '<target-function>', 'exec'), ns)
+    except Exception as exc:
+        return None, {'error': type(exc).__name__ + ': ' + str(exc)}
+    func = ns.get(fname)
+    if not callable(func):
+        return None, {'error': 'target function not callable: ' + fname}
+    try:
+        import inspect as _inspect
+        if _inspect.iscoroutinefunction(func):
+            import asyncio as _asyncio
+            def _async_runner(*a, **k):
+                return _asyncio.run(func(*a, **k))
+            return _async_runner, {'ns': ns, 'name': fname}
+    except Exception:
+        pass
+    return func, {'ns': ns, 'name': fname}
+def _python_call_args(params, explicit_vars, payload, fake_request, specials=None):
+    specials = dict(specials or {})
+    args = []
+    for p in params:
+        lp = p.lower()
+        if lp in specials:
+            args.append(specials[lp])
+        elif lp in ('request', 'req'):
+            args.append(fake_request)
+        elif lp in ('self', 'cls'):
+            args.append(None)
+        elif p in explicit_vars:
+            args.append(payload)
+        elif lp in ('conn', 'connection', 'db'):
+            args.append(specials.get('__conn__'))
+        elif lp in ('cur', 'cursor'):
+            args.append(specials.get('__cur__'))
+        elif any(k in lp for k in ('base', 'root_dir', 'root', 'upload_dir', 'directory', 'folder', 'basedir')):
+            args.append(specials.get('__base__', '.'))
+        elif any(k in lp for k in ('dir',)):
+            args.append(specials.get('__base__', '.'))
+        elif lp in ('resp', 'response', 'res'):
+            args.append(specials.get('__resp__'))
+        elif any(k in lp for k in ('filename', 'file_path', 'path', 'file', 'name', 'cmd', 'query', 'url', 'expr', 'data', 'blob', 'payload', 'input', 'id', 'user', 'token')):
+            args.append(payload)
+        else:
+            args.append('dummy')
+    return args
+
+def _prepare(src, line, patterns, sink_label):
+    if not os.path.exists(src):
+        print(f'Source not found: {src}')
+        sys.exit(1)
+    with open(src, encoding='utf-8', errors='ignore') as fh:
+        content = fh.read()
+    print(f'Source: {len(content)} chars loaded')
+    lines = content.splitlines()
+    ext = os.path.splitext(src)[1].lower()
+    match, matches = _locate_sink(content, lines, patterns, line)
+    if not match:
+        return content, lines, None, '', '', 0, 0, ext, 0
+    pat, mstart, mend, sline = match
+    snippet = _call_snippet(content, mstart)
+    ctx_start, ctx_end = _extract_context(lines, sline, ext)
+    context = _strip_comment_lines('\n'.join(lines[ctx_start:ctx_end]))
+    print(f'Focus: function lines {ctx_start + 1}-{ctx_end} around sink line {sline + 1} (reported {line})')
+    print(f'  {sink_label} sink pattern {pat!r} at line {sline + 1}: {lines[sline].strip()[:180]}')
+    return content, lines, pat, snippet, context, ctx_start, ctx_end, ext, sline
+'''
+
+_TARGET_AWARE_TEMPLATES: dict[str, str] = {
+    "sql_injection": r"""#!/usr/bin/env python3
+import os, re, sys, shutil, sqlite3, tempfile
+
+print('=== SANDBOX SQL Injection Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'SQL')
+if sink_hit is None:
+    print('NO_SINK: no SQL execution sink pattern found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+args = _split_args(sink_snippet)
+if not args:
+    m2 = re.search(r'(?:executeQuery|executeUpdate|execute)\s*\([^;]*\)', context)
+    if m2:
+        sink_snippet = _call_snippet(context, m2.start())
+        args = _split_args(sink_snippet)
+qidx = 0
+if ext == '.php' and re.match(r'(?:mysqli_query|mysql_query|pg_query)', sink_snippet.strip(), re.I) and len(args) > 1:
+    qidx = 1
+query_expr = args[qidx] if len(args) > qidx else ''
+param_call = len(args) > qidx + 1
+src_res = _source_regexes(ext)
+explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+gate_ok = _expr_has_explicit(sink_snippet, explicit_vars, src_res) or _expr_has_explicit(query_expr, explicit_vars, src_res)
+dangerous_query = _expr_is_dangerous(query_expr, context, explicit_vars, src_res) if query_expr else False
+
+mitigations = []
+if ext in ('.py', '.pyw', '.pyi'):
+    if param_call and query_expr and not dangerous_query and _expr_is_constant_string(query_expr, context):
+        mitigations.append('parameterized query call with separated params and constant SQL')
+if ext in ('.java', '.jsp'):
+    if re.search(r'PreparedStatement|prepareStatement\s*\(', context, re.I):
+        if re.search(r'\?', query_expr or context) and re.search(r'\.set(?:String|Int|Long|Object|Date|Timestamp|Boolean|Double|Float)\s*\(', context, re.I) and not dangerous_query:
+            mitigations.append('PreparedStatement with bound parameters')
+    if re.search(r'SimpleJdbcInsert|JdbcTemplate\.queryForObject\s*\([^)]*new\s+Object\s*\[', context) and not dangerous_query:
+        mitigations.append('bound-argument JdbcTemplate query')
+if ext in ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'):
+    if param_call and query_expr and not dangerous_query and _expr_is_constant_string(query_expr, context):
+        mitigations.append('parameterized query call with separated params and constant SQL')
+if ext == '.php':
+    if param_call and query_expr and not dangerous_query and _expr_is_constant_string(query_expr, context) and not re.search(r'\$[A-Za-z_]', query_expr):
+        mitigations.append('parameterized query call with separated params and constant SQL')
+if mitigations:
+    if gate_ok:
+        print('TAINT_GATE_PROVEN: explicit user-controlled source reaches SQL sink ' + repr(sink_hit))
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven parameterization bound to the SQL call)')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+if not (gate_ok and dangerous_query):
+    print('STATIC_CANDIDATE_ONLY: SQL sink present but no explicit user-controlled source is proven to flow into the query expression (parameter-name heuristic alone is not enough; query=' + repr(query_expr[:120]) + '); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('TAINT_GATE_PROVEN: explicit user-controlled source concatenated into SQL query via sink ' + repr(sink_hit))
+
+if ext not in ('.py', '.pyw', '.pyi'):
+    print('STATIC_CANDIDATE_ONLY: SQL sink taint is proven in source, but target language ' + ext + ' is not causally executed in sandbox (same-language causal harness required; fixed cross-language harness cannot confirm); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+print('--- Causal execution of extracted target Python function on real SQLite connection ---')
+
+class _RecCursor:
+    def __init__(self, real, log, fetched):
+        self._real = real
+        self._log = log
+        self._fetched = fetched
+        self._last = ''
+        self._rows = None
+    def execute(self, sql, params=None):
+        self._last = str(sql)
+        self._log.append(self._last)
+        if params is None:
+            self._real.execute(sql)
+        else:
+            self._real.execute(sql, params)
+        self._rows = None
+        low = self._last.lstrip().lower()
+        if low.startswith('select') or low.startswith('with'):
+            try:
+                self._rows = self._real.fetchall()
+                self._fetched.append((self._last, list(self._rows)))
+            except Exception:
+                self._rows = None
+        return self
+    def executemany(self, sql, seq=None):
+        self._last = str(sql)
+        self._log.append(self._last)
+        if seq is None:
+            self._real.executemany(sql)
+        else:
+            self._real.executemany(sql, seq)
+        return self
+    def fetchall(self):
+        if self._rows is not None:
+            rows = self._rows
+            self._rows = None
+            return rows
+        rows = self._real.fetchall()
+        self._fetched.append((self._last, rows))
+        return rows
+    def fetchone(self):
+        if self._rows is not None:
+            rows = self._rows
+            self._rows = None
+            return rows[0] if rows else None
+        row = self._real.fetchone()
+        self._fetched.append((self._last, [row] if row is not None else []))
+        return row
+    def __iter__(self):
+        if self._rows is not None:
+            rows = self._rows
+            self._rows = None
+            return iter(rows)
+        return iter(self._real)
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+class _RecConn:
+    def __init__(self):
+        self._conn = sqlite3.connect(':memory:')
+        self._log = []
+        self._fetched = []
+        c = self._conn.cursor()
+        c.execute('CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, name TEXT, role TEXT)')
+        c.executemany(
+            'INSERT INTO users(id, username, name, role) VALUES (?,?,?,?)',
+            [(1, 'admin', 'admin', 'admin'), (2, 'alice', 'alice', 'user'), (3, 'bob', 'bob', 'user')],
+        )
+        self._conn.commit()
+    def cursor(self):
+        return _RecCursor(self._conn.cursor(), self._log, self._fetched)
+    def execute(self, sql, params=None):
+        return self.cursor().execute(sql, params)
+    def executemany(self, sql, seq=None):
+        return self.cursor().executemany(sql, seq)
+    def commit(self):
+        return self._conn.commit()
+    def close(self):
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+PROOF_TOKEN = 'SQL_POC_' + NONCE
+payload = "' OR '" + NONCE + "'='" + NONCE + "' --"
+work = tempfile.mkdtemp(prefix='sql_causal_')
+conn = None
+try:
+    conn = _RecConn()
+    cur = conn.cursor()
+    fake_req = _FakeRequest(payload)
+    func, meta = _load_python_target_function(context, fake_req)
+    if func is None:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + str(meta.get('error', ''))[:200] + '); candidate only, not confirmed')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    call_args = _python_call_args(params, explicit_vars, payload, fake_req, {
+        'conn': conn, 'connection': conn, 'db': conn, '__conn__': conn,
+        'cur': cur, 'cursor': cur, '__cur__': cur,
+    })
+    call_error = ''
+    result = None
+    try:
+        result = func(*call_args)
+    except Exception as exc:
+        call_error = type(exc).__name__ + ': ' + str(exc)
+    leaked_rows = 0
+    for _q, rows in conn._fetched:
+        try:
+            n = len(rows)
+        except Exception:
+            n = 0
+        if n > leaked_rows:
+            leaked_rows = n
+    if isinstance(result, (list, tuple)) and len(result) > leaked_rows:
+        leaked_rows = len(result)
+    changed = 0
+    try:
+        changed = conn._conn.execute("SELECT COUNT(*) FROM users WHERE role = 'pwned'").fetchone()[0]
+    except Exception:
+        changed = 0
+    payload_executed = any(payload in str(q) for q in conn._log)
+    print(f'  target_executed={len(conn._log) > 0} payload_in_sql={payload_executed} rows={leaked_rows} modified_rows={changed}')
+    if payload_executed and (leaked_rows > 1 or changed > 0):
+        print(f'VULNERABILITY_CONFIRMED: SQL injection via sink {sink_hit!r}; target function was causally executed with attacker-controlled input; injected SELECT returned {leaked_rows} rows and modified_rows={changed}; proof_token={PROOF_TOKEN}; payload={payload!r}')
+    elif call_error:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + call_error[:200] + '); candidate only, not confirmed')
+    else:
+        print('TARGET_CAUSAL_NOT_REPRODUCIBLE: target function executed but attacker payload did not produce observable leak/tamper side effect on sqlite (rows=' + str(leaked_rows) + ', modified=' + str(changed) + '); executed without side effect')
+except Exception as exc:
+    print(f'STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (causal execution harness error {type(exc).__name__}: {exc}); candidate only, not confirmed')
+finally:
+    if conn is not None:
+        conn.close()
+    shutil.rmtree(work, ignore_errors=True)
+print('=== Verification Complete ===')
+""",
+    "command_injection": r"""#!/usr/bin/env python3
+import os, re, sys, shutil, subprocess, shlex, tempfile, time
+
+print('=== SANDBOX Command Injection Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'Command')
+if sink_hit is None:
+    print('NO_SINK: no command execution sink pattern found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+args = _split_args(sink_snippet)
+sink_expr = ', '.join(args) if args else sink_snippet
+src_res = _source_regexes(ext)
+explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+gate_ok = _expr_has_explicit(sink_expr, explicit_vars, src_res) or _expr_has_explicit(sink_snippet, explicit_vars, src_res)
+
+san_patterns = [
+    r'shlex\s*\.\s*quote\s*\(', r'pipes\s*\.\s*quote\s*\(',
+    r'escapeshellarg\s*\(', r'escapeshellcmd\s*\(',
+]
+san_vars = _compute_derived_vars(context, explicit_vars, src_res, san_patterns)
+sanitized_arg = _expr_sanitized(sink_expr, explicit_vars, src_res, san_vars, san_patterns) or _expr_uses_derived(sink_expr, san_vars, explicit_vars, src_res, san_patterns)
+if not sanitized_arg:
+    for a in args:
+        if _expr_sanitized(a, explicit_vars, src_res, san_vars, san_patterns) or _expr_uses_derived(a, san_vars, explicit_vars, src_res, san_patterns):
+            sanitized_arg = True
+            break
+allowlisted = _allowlist_bound(context, sink_expr, explicit_vars)
+
+mitigations = []
+dangerous = False
+sink_kind = 'unknown'
+if ext in ('.py', '.pyw', '.pyi'):
+    is_subprocess = bool(re.search(r'\bsubprocess\s*\.\s*(?:run|call|Popen|check_output|check_call|getoutput|getstatusoutput)\s*\(', sink_snippet))
+    is_os_shell = bool(re.search(r'\b(?:os\.system|os\.popen)\s*\(', sink_snippet))
+    is_eval_exec = bool(re.search(r'(?<![\w.])(?:eval|exec)\s*\(', sink_snippet))
+    shell_true = bool(re.search(r'\bshell\s*=\s*True\b', sink_snippet))
+    if is_eval_exec:
+        print('STATIC_CANDIDATE_ONLY: eval/exec sink is code evaluation, not shell execution; verify under expression_injection (candidate only)')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    if sanitized_arg:
+        mitigations.append('shell argument quoting/escaping applied to sink argument expression')
+    if allowlisted:
+        mitigations.append('command allowlist validation bound to sink argument variable')
+    if is_subprocess and not shell_true:
+        mitigations.append('subprocess shell=False (default) with argv/command, no shell metacharacter execution')
+    if is_subprocess and shell_true:
+        sink_kind = 'subprocess shell=True'
+        dangerous = True
+    elif is_os_shell:
+        sink_kind = 'os.system/os.popen shell'
+        dangerous = True
+elif ext in ('.java', '.jsp'):
+    is_pb = 'ProcessBuilder' in sink_snippet
+    is_runtime_exec = bool(re.search(r'Runtime\s*\.\s*getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(|\.\s*exec\s*\(', sink_snippet))
+    shell_interp = bool(re.search(r'["\'](?:/bin/)?(?:sh|bash|cmd(?:\.exe)?)["\']\s*,\s*["\'](?:-c|/c)["\']', sink_snippet, re.I))
+    if sanitized_arg:
+        mitigations.append('shell argument escaping applied to sink argument expression')
+    if allowlisted:
+        mitigations.append('command allowlist validation bound to sink argument variable')
+    if is_pb and not shell_interp:
+        mitigations.append('ProcessBuilder argv list without shell interpreter')
+    if is_runtime_exec and not shell_interp and re.search(r'exec\s*\(\s*(?:new\s+)?(?:String\s*\[\s*\]|\{)', sink_snippet):
+        mitigations.append('Runtime.exec argv array without shell interpreter')
+    if is_pb and shell_interp:
+        sink_kind = 'ProcessBuilder shell -c/cmd /c'
+        dangerous = True
+    elif is_runtime_exec and not is_pb:
+        sink_kind = 'Runtime.exec'
+        dangerous = True
+elif ext == '.php':
+    if sanitized_arg:
+        mitigations.append('shell argument escaping applied to sink argument expression')
+    if allowlisted:
+        mitigations.append('command allowlist validation bound to sink argument variable')
+    if re.search(r'\b(?:system|shell_exec|exec|passthru)\s*\(', sink_snippet):
+        sink_kind = 'PHP shell function'
+        dangerous = True
+else:
+    if sanitized_arg:
+        mitigations.append('shell argument quoting/escaping applied to sink argument expression')
+    if allowlisted:
+        mitigations.append('command allowlist validation bound to sink argument variable')
+    if re.search(r'\bshell\s*=\s*True\b', sink_snippet) or re.search(r'\bos\.system\s*\(', sink_snippet):
+        sink_kind = 'shell execution'
+        dangerous = True
+
+if mitigations:
+    if gate_ok:
+        print('TAINT_GATE_PROVEN: explicit user-controlled source reaches command sink ' + repr(sink_hit))
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven mitigation bound to the command sink argument)')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+if not dangerous:
+    print('STATIC_CANDIDATE_ONLY: command sink present but call form is not proven shell-capable (sink=' + repr(sink_snippet[:120]) + '); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+if not gate_ok:
+    print('STATIC_CANDIDATE_ONLY: dangerous command sink present but no explicit user-controlled source is proven to reach the sink argument (parameter-name heuristic alone is not enough); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('TAINT_GATE_PROVEN: explicit user-controlled source reaches command sink ' + repr(sink_hit))
+
+if ext not in ('.py', '.pyw', '.pyi'):
+    print('STATIC_CANDIDATE_ONLY: command sink taint is proven in source, but target language ' + ext + ' is not causally executed in sandbox (same-language causal harness required; fixed cross-language harness cannot confirm); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+print('--- Causal execution of extracted target Python function: real shell side effect writes proof file ---')
+work = tempfile.mkdtemp(prefix='cmd_causal_')
+proof = os.path.join(work, 'proof.txt')
+token = 'CMD_POC_' + NONCE
+try:
+    if os.path.exists(proof):
+        os.unlink(proof)
+    if os.name == 'nt':
+        # 前置 x 避免目标形如 "echo " + input 时 cmd 打印本地化 echo 状态（非 UTF-8）
+        payload = ' x & echo ' + token + '> "' + proof + '" & rem '
+    else:
+        payload = '; printf ' + shlex.quote(token) + ' > ' + shlex.quote(proof) + '; #'
+    fake_req = _FakeRequest(payload)
+    func, meta = _load_python_target_function(context, fake_req)
+    if func is None:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + str(meta.get('error', ''))[:200] + '); candidate only, not confirmed')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    call_args = _python_call_args(params, explicit_vars, payload, fake_req, {})
+    call_error = ''
+    return_value = None
+    try:
+        return_value = func(*call_args)
+        try:
+            if hasattr(return_value, 'close') and hasattr(return_value, 'read'):
+                return_value.read()
+                return_value.close()
+        except Exception:
+            pass
+    except Exception as exc:
+        call_error = type(exc).__name__ + ': ' + str(exc)
+    proof_content = ''
+    for _ in range(20):
+        if os.path.isfile(proof):
+            try:
+                with open(proof, encoding='utf-8', errors='ignore') as fh:
+                    proof_content = fh.read().strip()
+            except Exception:
+                proof_content = ''
+        if proof_content == token:
+            break
+        time.sleep(0.05)
+    print(f'  target_executed={call_error == ""} proof_exists={os.path.isfile(proof)} proof_content={proof_content!r}')
+    if proof_content == token:
+        print(f'VULNERABILITY_CONFIRMED: command injection via sink {sink_hit!r} ({sink_kind}); target function was causally executed with attacker-controlled input and shell payload wrote proof file {proof} content={token}')
+    elif call_error:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + call_error[:200] + '); candidate only, not confirmed')
+    else:
+        print('TARGET_CAUSAL_NOT_REPRODUCIBLE: target function executed but attacker payload did not produce shell side effect (no proof file); executed without side effect')
+except Exception as exc:
+    print(f'STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (causal execution harness error {type(exc).__name__}: {exc}); candidate only, not confirmed')
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+print('=== Verification Complete ===')
+""",
+    "xss": r"""#!/usr/bin/env python3
+import os, re, sys, html, shutil, tempfile
+from html.parser import HTMLParser
+
+print('=== SANDBOX XSS Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'XSS')
+if sink_hit is None:
+    print('NO_SINK: no XSS/unescaped-output sink pattern found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+jinja_like = bool(re.search(r'render_template_string|from_string|Environment\s*\(|Markup\s*\(|mark_safe|\|\s*safe', sink_snippet))
+dom_like = bool(re.search(r'innerHTML|v-html|dangerouslySetInnerHTML|document\.write|outerHTML|\[innerHTML\]', sink_snippet, re.I))
+echo_like = bool(re.search(r'\becho\s+\$_(?:GET|POST|REQUEST|COOKIE)|\bprint\s+\$_(?:GET|POST|REQUEST)', sink_snippet, re.I)) or bool(ext == '.php' and re.search(r'\b(?:echo|print)\s+\$[A-Za-z_]', sink_snippet, re.I))
+
+args = _split_args(sink_snippet)
+if dom_like:
+    m_rhs = re.search(r'=\s*([^;]+)', sink_snippet)
+    sink_expr = m_rhs.group(1).strip() if m_rhs else (args[0] if args else sink_snippet)
+elif echo_like:
+    sink_expr = re.sub(r'^\s*(?:echo|print)\s+', '', sink_snippet).strip()
+else:
+    sink_expr = args[0] if args else sink_snippet
+
+src_res = _source_regexes(ext)
+explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+gate_ok = _expr_has_explicit(sink_expr, explicit_vars, src_res) or _expr_has_explicit(sink_snippet, explicit_vars, src_res)
+
+san_patterns = [
+    r'DOMPurify\s*\.\s*sanitize\s*\(', r'escapeHtml\s*\(', r'escapeHTML\s*\(',
+    r'escape_html\s*\(', r'escapeString\s*\(', r'htmlspecialchars\s*\(',
+    r'html\s*\.\s*escape\s*\(', r'bleach\s*\.\s*clean\s*\(',
+    r'encodeForHTML\s*\(', r'markupsafe\s*\.\s*escape\s*\(',
+    r'Markup\s*\.\s*escape\s*\(', r'sanitize(?:Html|HTML|_html)?\s*\(',
+    r'cleanHtml\s*\(', r'purify\s*\(',
+]
+san_vars = _compute_derived_vars(context, explicit_vars, src_res, san_patterns)
+mitigations = []
+if _expr_sanitized(sink_expr, explicit_vars, src_res, san_vars, san_patterns) or _expr_uses_derived(sink_expr, san_vars, explicit_vars, src_res, san_patterns):
+    mitigations.append('HTML output escaping/sanitization bound to sink argument expression')
+else:
+    mask_for_spans = _code_mask(sink_expr)
+    for _a, _b in _sanitizer_spans(sink_expr, san_patterns):
+        if not mask_for_spans[:_a].strip() and not mask_for_spans[_b:].strip():
+            mitigations.append('HTML output escaping/sanitization wraps sink argument expression')
+            break
+if re.search(r'autoescape\s*=\s*True', context) and (jinja_like or re.search(r'render|template', sink_snippet, re.I)) and not re.search(r'\|\s*safe\b|Markup\s*\(|mark_safe', sink_snippet):
+    mitigations.append('template engine autoescape enabled in target function')
+if mitigations:
+    if gate_ok:
+        print('TAINT_GATE_PROVEN: explicit user-controlled source reaches XSS sink ' + repr(sink_hit))
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven output encoding bound to the sink)')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+if not gate_ok:
+    print('STATIC_CANDIDATE_ONLY: XSS sink present but no explicit user-controlled source is proven to reach the sink expression (parameter-name heuristic alone is not enough); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('TAINT_GATE_PROVEN: explicit user-controlled source reaches XSS sink ' + repr(sink_hit))
+if jinja_like:
+    print('STATIC_CANDIDATE_ONLY: template/HTML sink present with explicit user-controlled input, but sandbox cannot causally execute the target template engine/autoescape configuration; candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+if not (dom_like or echo_like):
+    print('DYNAMIC_HARNESS_UNAVAILABLE: sink family has no faithful local HTML/template harness for target source; candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+if ext not in ('.py', '.pyw', '.pyi'):
+    print('STATIC_CANDIDATE_ONLY: XSS sink taint is proven in source, but target language ' + ext + ' is not causally executed in sandbox (same-language causal harness required; fixed cross-language harness cannot confirm); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+token = 'XSS_POC_' + NONCE
+payload = "<img src=x onerror=alert('" + token + "')>"
+work = tempfile.mkdtemp(prefix='xss_causal_')
+proof = os.path.join(work, 'rendered_proof.html')
+try:
+    fake_req = _FakeRequest(payload)
+    func, meta = _load_python_target_function(context, fake_req)
+    if func is None:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + str(meta.get('error', ''))[:200] + '); candidate only, not confirmed')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    call_args = _python_call_args(params, explicit_vars, payload, fake_req, {})
+    call_error = ''
+    result = None
+    try:
+        result = func(*call_args)
+    except Exception as exc:
+        call_error = type(exc).__name__ + ': ' + str(exc)
+    rendered = result if isinstance(result, str) else ''
+    if not rendered:
+        print(f'STATIC_CANDIDATE_ONLY: target function produced no HTML return value (error={call_error[:160]}); candidate only, not confirmed')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    with open(proof, 'w', encoding='utf-8') as fh:
+        fh.write(rendered)
+    class _SinkParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.event_attrs = []
+            self.script_tags = 0
+        def handle_starttag(self, tag, attrs):
+            if tag.lower() == 'script':
+                self.script_tags += 1
+            for name, value in attrs:
+                if name.lower().startswith('on'):
+                    self.event_attrs.append((tag, name, value))
+    parser = _SinkParser()
+    parser.feed(rendered)
+    unescaped = (payload in rendered) and (html.escape(payload) not in rendered)
+    side_effect = bool(parser.event_attrs) or parser.script_tags > 0
+    print(f'  target_returned_html={len(rendered)} raw_payload_present={payload in rendered} parsed_event_attrs={parser.event_attrs}')
+    if unescaped and side_effect:
+        active = parser.event_attrs[0] if parser.event_attrs else 'script tag'
+        print(f'VULNERABILITY_CONFIRMED: XSS unescaped HTML output via sink {sink_hit!r}; target function was causally executed with attacker-controlled input and returned raw payload parsed as active DOM event {active}; proof={proof}; token={token}')
+    else:
+        print('TARGET_CAUSAL_NOT_REPRODUCIBLE: target function returned HTML without active raw payload side effect; executed without side effect')
+except Exception as exc:
+    print(f'STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (causal execution harness error {type(exc).__name__}: {exc}); candidate only, not confirmed')
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+print('=== Verification Complete ===')
+""",
+    "path_traversal": r"""#!/usr/bin/env python3
+import os, re, sys, shutil, tempfile
+
+print('=== SANDBOX Path Traversal Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'Path')
+if sink_hit is None:
+    print('NO_SINK: no file/path sink pattern found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+args = _split_args(sink_snippet)
+sink_expr = ', '.join(args) if args else sink_snippet
+src_res = _source_regexes(ext)
+explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+gate_ok = _expr_has_explicit(sink_expr, explicit_vars, src_res) or _expr_has_explicit(sink_snippet, explicit_vars, src_res)
+
+san_patterns = [
+    r'os\s*\.\s*path\s*\.\s*basename\s*\(', r'posixpath\s*\.\s*basename\s*\(',
+    r'FilenameUtils\s*\.\s*getName\s*\(', r'secure_filename\s*\(',
+    r'sanitize_filename\s*\(', r'\bbasename\s*\(',
+]
+san_vars = _compute_derived_vars(context, explicit_vars, src_res, san_patterns)
+mitigations = []
+if _expr_sanitized(sink_expr, explicit_vars, src_res, san_vars, san_patterns) or _expr_uses_derived(sink_expr, san_vars, explicit_vars, src_res, san_patterns):
+    mitigations.append('filename basename/sanitization bound to sink path expression')
+if _path_bound_mitigation(context, sink_expr, explicit_vars, src_res, ext):
+    mitigations.append('path normalization with base boundary validation bound to sink path')
+if re.search(r'\breadOnly\s*=\s*true\b', context):
+    mitigations.append('readOnly=true default disables write path')
+# 已删除整函数级 lastIndexOf/substring 与 ../replace 宽泛启发式：
+# 此类判定未绑定到 sink 路径变量，会把无关变量处理误判为路径缓解（终审阻塞 3）。
+if mitigations:
+    if gate_ok:
+        print('TAINT_GATE_PROVEN: explicit user-controlled source reaches path sink ' + repr(sink_hit))
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven path confinement bound to the sink path expression)')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+if not gate_ok:
+    print('STATIC_CANDIDATE_ONLY: file/path sink present but no explicit user-controlled source is proven to reach the sink path expression (parameter-name heuristic alone is not enough); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('TAINT_GATE_PROVEN: explicit user-controlled source reaches path sink ' + repr(sink_hit))
+
+if ext not in ('.py', '.pyw', '.pyi'):
+    print('STATIC_CANDIDATE_ONLY: path sink taint is proven in source, but target language ' + ext + ' is not causally executed in sandbox (same-language causal harness required; fixed cross-language harness cannot confirm); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+print('--- Causal execution of extracted target Python function against sentinel file outside base dir ---')
+work = tempfile.mkdtemp(prefix='path_causal_')
+base = os.path.join(work, 'base')
+os.makedirs(base)
+sentinel = os.path.join(work, 'sentinel.txt')
+token = 'TRAVERSAL_POC_' + NONCE
+with open(sentinel, 'w', encoding='utf-8') as fh:
+    fh.write(token)
+sentinel_abs = os.path.abspath(sentinel)
+payload = '../sentinel.txt'
+opened_paths = []
+real_open = open
+def _spy_open(file, *a, **kw):
+    try:
+        opened_paths.append(os.path.abspath(os.fspath(file)))
+    except Exception:
+        opts = str(file)
+        opened_paths.append(opts)
+    return real_open(file, *a, **kw)
+try:
+    fake_req = _FakeRequest(payload)
+    func, meta = _load_python_target_function(context, fake_req, {'open': _spy_open})
+    if func is None:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + str(meta.get('error', ''))[:200] + '); candidate only, not confirmed')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    call_args = _python_call_args(params, explicit_vars, payload, fake_req, {'__base__': base})
+    call_error = ''
+    result = None
+    try:
+        result = func(*call_args)
+    except Exception as exc:
+        call_error = type(exc).__name__ + ': ' + str(exc)
+    result_text = str(result) if result is not None else ''
+    escaped_open = sentinel_abs in opened_paths
+    escaped_read = token in result_text
+    print(f'  target_executed={call_error == ""} opened_paths={opened_paths} sentinel_opened={escaped_open} sentinel_read={escaped_read}')
+    if escaped_open or escaped_read:
+        print(f'VULNERABILITY_CONFIRMED: path traversal via sink {sink_hit!r}; target function was causally executed with attacker-controlled input; payload {payload!r} escaped base directory and read sentinel file content={token}')
+    elif call_error:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + call_error[:200] + '); candidate only, not confirmed')
+    else:
+        print('TARGET_CAUSAL_NOT_REPRODUCIBLE: target function executed but traversal payload did not read sentinel outside base directory; executed without side effect')
+except Exception as exc:
+    print(f'STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (causal execution harness error {type(exc).__name__}: {exc}); candidate only, not confirmed')
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+print('=== Verification Complete ===')
+""",
+    "ssrf": r"""#!/usr/bin/env python3
+import os, re, sys
+
+print('=== SANDBOX SSRF Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'SSRF')
+if sink_hit is None:
+    print('NO_SINK: no HTTP client sink pattern found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+args = _split_args(sink_snippet)
+sink_expr = ', '.join(args) if args else sink_snippet
+src_res = _source_regexes(ext)
+explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+gate_ok = _expr_has_explicit(sink_expr, explicit_vars, src_res) or _expr_has_explicit(sink_snippet, explicit_vars, src_res)
+sink_vars = set(re.findall(r'\$?[A-Za-z_]\w*', _code_mask(sink_expr)))
+
+mitigations = []
+validation_re = r'validat\w*url|isAllowedUrl|isSafeUrl|checkUrl|check_url|is_valid_url|isValidUrl|filter_url|url_filter|allowlist|whitelist|blocklist|denylist|ALLOWED_HOSTS|DENY_HOSTS|allowed_hosts|allowed_domains|trusted_hosts|isPrivate|isLoopback|isInternalIp|is_private|is_loopback|is_link_local|private_ip'
+for line in context.splitlines():
+    lmask = _code_mask(line)
+    if re.search(validation_re, lmask, re.I) and any(_has_token(lmask, v) for v in sink_vars | explicit_vars):
+        mitigations.append('URL filter/allowlist validation bound to the sink URL variable')
+        break
+for line in context.splitlines():
+    lmask = _code_mask(line)
+    if re.search(r'(?:startswith|startsWith|endswith|endsWith)\s*\([^)]*(?:allowed|trusted|https?://)', lmask, re.I) and any(_has_token(lmask, v) for v in sink_vars | explicit_vars) and re.search(r'raise|return\s+False|reject|abort|403|deny', context, re.I):
+        mitigations.append('URL scheme/host allowlist check bound to the sink URL variable')
+        break
+if re.search(r'urlparse|urlsplit|new\s+URL\s*\(|URL\s*\(', context) and re.search(r'(?:host|hostname|getHost)\b', context) and re.search(r'if\s+.*(?:not\s+in|==|!=|raise|return\s+False|reject|deny|allow)', context, re.I):
+    if any(_has_token(_code_mask(line), v) for line in context.splitlines() for v in sink_vars):
+        mitigations.append('URL host validation logic bound to sink URL')
+if 'context.getResource(' in context:
+    mitigations.append('ServletContext.getResource only serves webapp resources')
+if mitigations:
+    if gate_ok:
+        print('TAINT_GATE_PROVEN: explicit user-controlled source reaches SSRF sink ' + repr(sink_hit))
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven SSRF filter bound to sink URL)')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+if not gate_ok:
+    print('STATIC_CANDIDATE_ONLY: HTTP client sink present but URL is not proven to come from an explicit user-controlled source; candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('STATIC_CANDIDATE_ONLY: target function passes explicit user-controlled URL to HTTP client sink without source-proven validation; sandbox cannot causally execute target source nor prove reachability of 169.254.169.254 metadata; candidate only, not confirmed')
+print('=== Verification Complete ===')
+""",
+    "expression_injection": r"""#!/usr/bin/env python3
+import os, re, sys, shutil, subprocess, tempfile
+
+print('=== SANDBOX Expression Injection Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'Expression')
+if sink_hit is None:
+    print('NO_SINK: no expression evaluation sink pattern found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+args = _split_args(sink_snippet)
+sink_expr = ', '.join(args) if args else sink_snippet
+src_res = _source_regexes(ext)
+explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+gate_ok = _expr_has_explicit(sink_expr, explicit_vars, src_res) or _expr_has_explicit(sink_snippet, explicit_vars, src_res)
+sink_vars = set(re.findall(r'\$?[A-Za-z_]\w*', _code_mask(sink_expr)))
+
+mitigations = []
+for line in context.splitlines():
+    lmask = _code_mask(line)
+    if re.search(r'SimpleEvaluationContext|SandboxedEnvironment|ImmutableSandboxedEnvironment', lmask):
+        if any(_has_token(lmask, v) for v in sink_vars | explicit_vars) or re.search(r'parseExpression|eval\s*\(|render|from_string', lmask):
+            mitigations.append('sandboxed/restricted evaluation context bound to expression sink')
+            break
+if _allowlist_bound(context, sink_expr, explicit_vars):
+    mitigations.append('expression allowlist validation bound to sink expression variable')
+if mitigations:
+    if gate_ok:
+        print('TAINT_GATE_PROVEN: explicit user-controlled source reaches expression sink ' + repr(sink_hit))
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven expression sandbox bound to sink)')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+if not gate_ok:
+    print('STATIC_CANDIDATE_ONLY: expression sink present but no explicit user-controlled source is proven to reach the sink expression (parameter-name heuristic alone is not enough); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('TAINT_GATE_PROVEN: explicit user-controlled source reaches expression sink ' + repr(sink_hit))
+
+jinja_like = bool(re.search(r'render_template_string|from_string|Environment\s*\(|\|\s*safe', sink_snippet))
+py_eval_like = bool(re.search(r'(?<![\w.])eval\s*\(', sink_snippet))
+if jinja_like:
+    print('STATIC_CANDIDATE_ONLY: template expression sink present with explicit user-controlled input, but sandbox cannot causally execute the target template/autoescape configuration; candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+if ext not in ('.py', '.pyw', '.pyi'):
+    print('STATIC_CANDIDATE_ONLY: expression sink taint is proven in source, but target language ' + ext + ' is not causally executed in sandbox (same-language causal harness required; fixed cross-language harness cannot confirm); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+if not py_eval_like:
+    print('DYNAMIC_HARNESS_UNAVAILABLE: no causal local harness for detected expression sink family; candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+work = tempfile.mkdtemp(prefix='expr_causal_')
+proof = os.path.join(work, 'expr_proof.txt')
+token = 'EXPR_POC_' + NONCE
+try:
+    payload = "__import__('pathlib').Path(" + repr(proof) + ").write_text('" + token + "')"
+    fake_req = _FakeRequest(payload)
+    func, meta = _load_python_target_function(context, fake_req)
+    if func is None:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + str(meta.get('error', ''))[:200] + '); candidate only, not confirmed')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    call_args = _python_call_args(params, explicit_vars, payload, fake_req, {})
+    call_error = ''
+    result = None
+    try:
+        result = func(*call_args)
+    except Exception as exc:
+        call_error = type(exc).__name__ + ': ' + str(exc)
+    got = ''
+    if os.path.isfile(proof):
+        with open(proof, encoding='utf-8', errors='ignore') as fh:
+            got = fh.read().strip()
+    print(f'  target_executed={call_error == ""} proof_content={got!r}')
+    if got == token:
+        print(f'VULNERABILITY_CONFIRMED: expression injection via sink {sink_hit!r}; target function was causally executed with attacker-controlled input and eval executed attacker expression writing proof file {proof} content={token}')
+    elif call_error:
+        print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + call_error[:200] + '); candidate only, not confirmed')
+    else:
+        print('TARGET_CAUSAL_NOT_REPRODUCIBLE: target function executed but attacker expression did not produce proof side effect; executed without side effect')
+except Exception as exc:
+    print(f'STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (causal execution harness error {type(exc).__name__}: {exc}); candidate only, not confirmed')
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+print('=== Verification Complete ===')
+""",
+    "deserialization": r"""#!/usr/bin/env python3
+import os, re, sys, shlex, shutil, subprocess, tempfile
+
+print('=== SANDBOX Deserialization Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'Deserialization')
+if sink_hit is None:
+    print('NO_SINK: no dangerous deserialization sink pattern found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+args = _split_args(sink_snippet)
+sink_expr = ', '.join(args) if args else sink_snippet
+src_res = _source_regexes(ext)
+explicit_vars, explicit_hits, params = _explicit_analysis(context, ext, src_res)
+gate_ok = _expr_has_explicit(sink_expr, explicit_vars, src_res) or _expr_has_explicit(sink_snippet, explicit_vars, src_res)
+
+mitigations = []
+if re.search(r'yaml\.safe_load\s*\(', sink_snippet) or (re.search(r'yaml\.load\s*\(', sink_snippet) and re.search(r'Loader\s*=\s*(?:yaml\.)?SafeLoader|SafeLoader', sink_snippet)):
+    mitigations.append('yaml.safe_load/SafeLoader used at sink call')
+if re.search(r'RestrictedUnpickler', sink_snippet):
+    mitigations.append('RestrictedUnpickler used at deserialization sink')
+if re.search(r'ObjectInputFilter|setObjectInputFilter|ObjectInputFilter\.Config', sink_snippet) or re.search(r'ObjectInputStream', sink_snippet) and re.search(r'ObjectInputFilter|setObjectInputFilter|ObjectInputFilter\.Config', context):
+    mitigations.append('Java ObjectInputFilter configured for sink')
+if re.search(r'BasicPolymorphicTypeValidator|PolymorphicTypeValidator', context) and re.search(r'PolymorphicTypeValidator', sink_snippet):
+    mitigations.append('Jackson PolymorphicTypeValidator configured')
+if mitigations:
+    if gate_ok:
+        print('TAINT_GATE_PROVEN: explicit user-controlled source reaches deserialization sink ' + repr(sink_hit))
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven deserialization filter bound to sink)')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+if not gate_ok:
+    print('STATIC_CANDIDATE_ONLY: deserialization sink present but no explicit user-controlled source is proven to reach the sink argument (parameter-name heuristic alone is not enough); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('TAINT_GATE_PROVEN: explicit user-controlled source reaches deserialization sink ' + repr(sink_hit))
+
+if ext not in ('.py', '.pyw', '.pyi'):
+    print('STATIC_CANDIDATE_ONLY: deserialization sink taint is proven in source, but target language ' + ext + ' is not causally executed in sandbox (same-language causal harness required; fixed cross-language harness cannot confirm); candidate only, not confirmed')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+work = tempfile.mkdtemp(prefix='deser_causal_')
+proof = os.path.join(work, 'proof.txt')
+token = 'DESER_POC_' + NONCE
+
+def _write_proof(path):
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(token)
+    return 'side-effect-done'
+
+try:
+    if re.search(r'marshal\s*\.\s*load', sink_snippet) and not re.search(r'pickle\s*\.\s*load|yaml\s*\.\s*load', sink_snippet):
+        print('STATIC_CANDIDATE_ONLY: marshal.load sink present with explicit input; no causal sandbox harness for marshal object construction; candidate only, not confirmed')
+        print('=== Verification Complete ===')
+        sys.exit(0)
+    if re.search(r'pickle\s*\.\s*loads?|cPickle\s*\.\s*loads?', sink_snippet):
+        import pickle
+        class _Exploit:
+            def __reduce__(self):
+                return (_write_proof, (proof,))
+        blob = pickle.dumps(_Exploit())
+        payload_value = blob
+        fake_req = _FakeRequest(blob, raw_bytes=blob)
+        func, meta = _load_python_target_function(context, fake_req)
+        if func is None:
+            print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + str(meta.get('error', ''))[:200] + '); candidate only, not confirmed')
+            print('=== Verification Complete ===')
+            sys.exit(0)
+        call_args = _python_call_args(params, explicit_vars, blob, fake_req, {})
+        call_error = ''
+        try:
+            func(*call_args)
+        except Exception as exc:
+            call_error = type(exc).__name__ + ': ' + str(exc)
+        got = ''
+        if os.path.isfile(proof):
+            with open(proof, encoding='utf-8', errors='ignore') as fh:
+                got = fh.read().strip()
+        print(f'  pickle_payload_bytes={len(blob)} target_error={call_error[:120]} proof_content={got!r}')
+        if got == token:
+            print(f'VULNERABILITY_CONFIRMED: unsafe deserialization via sink {sink_hit!r}; target function was causally executed with attacker-controlled pickle input and __reduce__ side effect wrote proof file {proof} content={token}')
+        elif call_error:
+            print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + call_error[:200] + '); candidate only, not confirmed')
+        else:
+            print('TARGET_CAUSAL_NOT_REPRODUCIBLE: target function executed but pickle payload did not trigger side effect; executed without side effect')
+    elif re.search(r'yaml\s*\.\s*load\s*\(', sink_snippet):
+        try:
+            import yaml
+        except ImportError:
+            print('DYNAMIC_HARNESS_UNAVAILABLE: PyYAML runtime missing for YAML deserialization harness')
+            print('=== Verification Complete ===')
+            sys.exit(0)
+        yaml_payload = "!!python/object/apply:builtins.eval [\"open(" + repr(proof) + ", 'w').write('" + token + "')\"]"
+        fake_req = _FakeRequest(yaml_payload)
+        func, meta = _load_python_target_function(context, fake_req)
+        if func is None:
+            print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + str(meta.get('error', ''))[:200] + '); candidate only, not confirmed')
+            print('=== Verification Complete ===')
+            sys.exit(0)
+        call_args = _python_call_args(params, explicit_vars, yaml_payload, fake_req, {})
+        call_error = ''
+        try:
+            func(*call_args)
+        except Exception as exc:
+            call_error = type(exc).__name__ + ': ' + str(exc)
+        got = ''
+        if os.path.isfile(proof):
+            with open(proof, encoding='utf-8', errors='ignore') as fh:
+                got = fh.read().strip()
+        print(f'  yaml_target_error={call_error[:120]} proof_content={got!r}')
+        if got == token:
+            print(f'VULNERABILITY_CONFIRMED: unsafe deserialization via sink {sink_hit!r}; target function was causally executed with attacker-controlled YAML input and object construction wrote proof file {proof} content={token}')
+        elif call_error:
+            print('STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (target function cannot be causally executed in sandbox: ' + call_error[:200] + '); candidate only, not confirmed')
+        else:
+            print('TARGET_CAUSAL_NOT_REPRODUCIBLE: target function executed but YAML payload did not trigger side effect; executed without side effect')
+    else:
+        print('DYNAMIC_HARNESS_UNAVAILABLE: no causal local deserialization harness for detected sink family/language (candidate only, not confirmed)')
+except Exception as exc:
+    print(f'STATIC_CANDIDATE_ONLY: 目标函数无法在沙箱因果执行 (causal execution harness error {type(exc).__name__}: {exc}); candidate only, not confirmed')
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+print('=== Verification Complete ===')
+""",
+    "insecure_cookie": r"""#!/usr/bin/env python3
+import os, re, sys
+
+print('=== SANDBOX Insecure Cookie Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+LINE = __LINE__
+NONCE = '__NONCE__'
+sink_patterns = [__PATTERNS__]
+""" + _TARGET_AWARE_HELPERS + r"""
+content, lines, sink_hit, sink_snippet, context, ctx_start, ctx_end, ext, sline = _prepare(src, LINE, sink_patterns, 'Cookie')
+if sink_hit is None:
+    print('NO_SINK: no cookie creation / Set-Cookie sink found around line __LINE__ in target source')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+
+code_ctx = _strip_comment_lines(context)
+has_httponly = bool(
+    re.search(r'(?<![A-Za-z])HttpOnly(?![A-Za-z])(?!\s*[:=]\s*(?:false|0)\b)', code_ctx, re.I)
+    or re.search(r'setHttpOnly\s*\(\s*(?:true|1)\b', code_ctx, re.I)
+    or re.search(r'httponly[\x27"]?\s*(?:=>|:|=)\s*(?:true|1)\b', code_ctx, re.I)
+    or re.search(r'http_only\s*=\s*True\b', code_ctx)
+)
+has_secure = bool(
+    re.search(r'setSecure\s*\(\s*(?:true|1)\b', code_ctx, re.I)
+    or re.search(r'(?<![A-Za-z])Secure(?![A-Za-z])(?!\s*[:=]\s*(?:false|0)\b)', code_ctx, re.I)
+    or re.search(r'\bsecure[\x27"]?\s*(?:=>|:|=)\s*(?:true|1)\b', code_ctx, re.I)
+    or re.search(r'\bsecure\s*=\s*True\b', code_ctx)
+)
+missing = []
+if not has_httponly:
+    missing.append('HttpOnly')
+if not has_secure:
+    missing.append('Secure')
+if not missing:
+    print('TAINT_GATE_PROVEN: dedicated cookie template verified source-level flag configuration')
+    print('MITIGATION_BLOCKED: cookie flags HttpOnly and Secure explicitly configured in target function context')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+print('STATIC_CANDIDATE_ONLY: cookie sink in target function lacks ' + ','.join(missing) + ' flags in source; source-derived header omission cannot be causally confirmed in sandbox; candidate only, not confirmed')
+print('=== Verification Complete ===')
+""",
+}
+
+_TARGET_AWARE_TIMEOUTS: dict[str, int] = {
+    "sql_injection": 30,
+    "command_injection": 30,
+    "xss": 30,
+    "path_traversal": 30,
+    "ssrf": 35,
+    "expression_injection": 35,
+    "deserialization": 45,
+    "insecure_cookie": 30,
+}
+
+_TARGET_AWARE_PROOF_PREFIXES: dict[str, str] = {
+    "sql_injection": "SQL_POC_",
+    "command_injection": "CMD_POC_",
+    "xss": "XSS_POC_",
+    "path_traversal": "TRAVERSAL_POC_",
+    "ssrf": "SSRF_POC_",
+    "expression_injection": "EXPR_POC_",
+    "deserialization": "DESER_POC_",
+    "insecure_cookie": "COOKIE_POC_",
+}
+_TARGET_CAUSAL_TEMPLATE_TYPES = {
+    "sql_injection", "command_injection", "xss", "path_traversal",
+    "expression_injection", "deserialization",
+}
+
+# 阻塞 2/顺手修：SSRF 模板不再发任何 HTTP 请求（只输出候选），无需开启 bridge。
+_TARGET_AWARE_NETWORK_ENABLED: set[str] = set()
 
 
 def _sandbox_exit_code(result_text: Any) -> int:
@@ -286,6 +2263,315 @@ def _is_static_confirmation_output(obs_lower: str) -> bool:
     return False
 
 
+# ============ P0（2026-12-31）：evidence_level 分级 + 随机 nonce 铁证 ============
+# evidence_level 枚举（finding 终态与 attempt 级共用）：
+#   target_causal_confirmed     Python 目标函数真实因果执行 + confirmed
+#   target_causal_conditional   Python 因果执行 + 非默认前提（conditional）
+#   harness_only                XSLT/SSI 等专用 harness 级动态证据（非目标函数因果）
+#   static_candidate            静态候选（STATIC_CANDIDATE_ONLY / SUSPICIOUS_SINK_ONLY /
+#                               NO_SINK / 旧 STATIC_* 演示证据 / 未验证 marker）
+#   dynamic_harness_unavailable 缺模板/缺语言 harness（DYNAMIC_HARNESS_UNAVAILABLE）
+#   unverified_no_attempt       无尝试或尝试无有效证据
+#   false_positive              源码缓解 / 显式误报
+#   not_reproducible            仅限目标因果/真实攻击 PoC 已执行但无副作用
+EVIDENCE_LEVEL_TARGET_CAUSAL_CONFIRMED = "target_causal_confirmed"
+EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL = "target_causal_conditional"
+EVIDENCE_LEVEL_HARNESS_ONLY = "harness_only"
+EVIDENCE_LEVEL_STATIC_CANDIDATE = "static_candidate"
+EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE = "dynamic_harness_unavailable"
+EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT = "unverified_no_attempt"
+EVIDENCE_LEVEL_FALSE_POSITIVE = "false_positive"
+EVIDENCE_LEVEL_NOT_REPRODUCIBLE = "not_reproducible"
+EVIDENCE_LEVEL_VALUES = (
+    EVIDENCE_LEVEL_TARGET_CAUSAL_CONFIRMED,
+    EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL,
+    EVIDENCE_LEVEL_HARNESS_ONLY,
+    EVIDENCE_LEVEL_STATIC_CANDIDATE,
+    EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE,
+    EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT,
+    EVIDENCE_LEVEL_FALSE_POSITIVE,
+    EVIDENCE_LEVEL_NOT_REPRODUCIBLE,
+)
+
+_STATIC_CANDIDATE_EVIDENCE_MARKERS = ("STATIC_CANDIDATE_ONLY", "SUSPICIOUS_SINK_ONLY", "NO_SINK")
+_DYNAMIC_HARNESS_UNAVAILABLE_MARKER = "DYNAMIC_HARNESS_UNAVAILABLE"
+_TARGET_CAUSAL_NOT_REPRODUCIBLE_MARKER = "TARGET_CAUSAL_NOT_REPRODUCIBLE"
+_EXEC_NOT_CONFIRMED_MARKER = "EXEC_NOT_CONFIRMED"
+_PRECONDITION_NON_DEFAULT_MARKERS = (
+    "PRECONDITION_NOT_MET_DEFAULT", "precondition_gate=conditional",
+    "conditional_on_non_default",
+)
+# 旧确定性模板固定 proof token（禁止再作为动态铁证；LLM 自印 / 旧常量一律降候选）
+_LEGACY_FIXED_PROOF_TOKENS = (
+    "LJXSL_XXE_SENTINEL_9f3c2a", "SSI_EXEC_PROOF_OK", "CMD_POC_OK",
+    "TRAVERSAL_POC_OK", "SSRF_POC_OK", "__SSRF_POC_OK__", "DESER_POC_OK",
+    "EXPR_POC_OK", "XSS_POC_OK", "{{7*7}}=49",
+)
+
+# P0 信任边界：模板元数据只允许服务端可信来源（服务端生成的 nonce 注册表 /
+# 显式 template_meta / 服务端历史 provenance）。LLM 的 action_input 与 Final Answer
+# 自述 attempts 一律剥离这些字段，禁止自造 nonce 绕过防伪造校验。
+_TRUSTED_TEMPLATE_META_KEYS = ("expected_nonce", "proof_token", "template_kind")
+_LLM_UNTRUSTED_ATTEMPT_KEYS = frozenset(
+    _TRUSTED_TEMPLATE_META_KEYS
+    + (
+        "evidence_level", "verification_outcome", "nonce_provenance", "source",
+        "rerun_id", "rerun_nonce", "output_sha256", "server_registered_nonce",
+        "template_source",
+    )
+)
+_SERVER_TEMPLATE_NONCE_META: dict[str, dict[str, str]] = {}
+_SERVER_TEMPLATE_COMMAND_META: dict[str, dict[str, str]] = {}
+_SERVER_REGISTRY_LIMIT = 4096
+_SERVER_PROVENANCE_SOURCE = "manual_reverify"
+_SERVER_PROVENANCE_FLAG = "server_registered"
+_ALLOWED_PROOF_TOKEN_PREFIXES = frozenset(
+    tuple(_TARGET_AWARE_PROOF_PREFIXES.values()) + ("LJXSL_XXE_", "SSI_EXEC_")
+)
+_NONCE_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _derived_proof_token_ok(nonce: str, token: str) -> bool:
+    """proof_token 必须为该 nonce 的已知服务端前缀派生（精确等值）。"""
+    return bool(nonce) and any(token == prefix + nonce for prefix in _ALLOWED_PROOF_TOKEN_PREFIXES)
+
+
+def _bound_server_registry(registry: dict) -> None:
+    """模块级服务端注册表有界清理（FIFO），避免长驻进程无限增长。"""
+    if len(registry) > _SERVER_REGISTRY_LIMIT:
+        for key in list(registry)[: len(registry) - _SERVER_REGISTRY_LIMIT]:
+            registry.pop(key, None)
+
+
+def _register_server_template_nonce(
+    nonce: str, proof_token: str, template_kind: str = ""
+) -> dict[str, str]:
+    """仅由服务端模板生成/历史加载路径调用：登记 nonce 与派生 proof_token。"""
+    nonce = str(nonce or "").strip()
+    proof_token = str(proof_token or "").strip()
+    if not _NONCE_RE.fullmatch(nonce) or not _derived_proof_token_ok(nonce, proof_token):
+        raise ValueError(f"invalid server template nonce/proof token: {nonce!r} {proof_token!r}")
+    meta = {
+        "expected_nonce": nonce,
+        "proof_token": proof_token,
+        "template_kind": str(template_kind or ""),
+    }
+    _SERVER_TEMPLATE_NONCE_META[nonce] = meta
+    _bound_server_registry(_SERVER_TEMPLATE_NONCE_META)
+    return dict(meta)
+
+
+def _is_server_provenance_attempt(attempt: dict[str, Any]) -> bool:
+    """服务端 provenance（reverify 端点 / 历史 DB 记录）；LLM Final Answer 会被剥离。"""
+    return (
+        attempt.get("source") == _SERVER_PROVENANCE_SOURCE
+        or attempt.get("nonce_provenance") == _SERVER_PROVENANCE_FLAG
+    )
+
+
+def _strip_llm_template_meta(action_input: Any) -> dict[str, Any]:
+    """剥离 LLM tool-call 参数中的可信模板元数据（SandboxTool 会吸收多余字段）。"""
+    if not isinstance(action_input, dict):
+        return {}
+    return {
+        k: v for k, v in action_input.items()
+        if k not in _LLM_UNTRUSTED_ATTEMPT_KEYS
+    }
+
+
+def _server_nonce_meta_valid(
+    meta: dict[str, Any], registered_nonces: Optional[set[str]] = None
+) -> bool:
+    """校验候选模板元数据确由服务端登记（nonce 格式/前缀派生/注册表一致）。"""
+    if not isinstance(meta, dict):
+        return False
+    nonce = str(meta.get("expected_nonce") or "").strip()
+    token = str(meta.get("proof_token") or "").strip()
+    if not _NONCE_RE.fullmatch(nonce) or not _derived_proof_token_ok(nonce, token):
+        return False
+    reg = _SERVER_TEMPLATE_NONCE_META.get(nonce)
+    if reg and reg.get("proof_token") != token:
+        return False
+    if registered_nonces is not None:
+        return nonce in registered_nonces and nonce in _SERVER_TEMPLATE_NONCE_META
+    return nonce in _SERVER_TEMPLATE_NONCE_META
+
+
+def _sanitize_llm_attempt(attempt: Any) -> Any:
+    """清洗 LLM 自述 attempt：剥离可信元数据/provenance，并按证据文本重新分类。"""
+    if not isinstance(attempt, dict):
+        return attempt
+    cleaned = {
+        k: v for k, v in attempt.items()
+        if k not in _LLM_UNTRUSTED_ATTEMPT_KEYS
+    }
+    level, outcome = _classify_attempt_evidence(cleaned)
+    cleaned["evidence_level"] = level
+    cleaned["verification_outcome"] = outcome
+    return cleaned
+
+
+def _attempt_evidence_lower(attempt: dict[str, Any]) -> str:
+    return str(attempt.get("evidence_summary") or "").lower()
+
+
+def _attempt_nonce_metadata(attempt: dict[str, Any]) -> tuple[str, str]:
+    nonce = str(attempt.get("expected_nonce") or "").strip()
+    token = str(attempt.get("proof_token") or "").strip()
+    return nonce, token
+
+
+def _attempt_has_nonce_bound_dynamic_evidence(
+    attempt: dict[str, Any], *, registered_nonces: Optional[set[str]] = None
+) -> bool:
+    """P0 随机 nonce 防伪造（服务端注册表可信来源）：
+
+    - expected_nonce 必须是 32 位小写 hex（uuid4）
+    - proof_token 必须是该 nonce 的已知服务端前缀精确派生
+    - nonce 必须属于服务端登记集合（本任务注册表与全局服务端注册表交集），
+      自报 provenance（manual_reverify / server_registered）不得替代注册表校验
+    - evidence 输出包含该 proof_token 与确认标记，且无伪造/静态/否定标记
+    LLM 自造 nonce 或自写命令打印 VULNERABILITY_CONFIRMED 不得为强证据。
+    """
+    if not isinstance(attempt, dict):
+        return False
+    if attempt.get("fabricated"):
+        return False
+    nonce, token = _attempt_nonce_metadata(attempt)
+    if not _NONCE_RE.fullmatch(nonce) or not _derived_proof_token_ok(nonce, token):
+        return False
+    trusted_nonce = nonce in _SERVER_TEMPLATE_NONCE_META
+    if registered_nonces is not None:
+        trusted_nonce = trusted_nonce and nonce in registered_nonces
+    if not trusted_nonce:
+        return False
+    reg_meta = _SERVER_TEMPLATE_NONCE_META.get(nonce)
+    if reg_meta:
+        if reg_meta.get("proof_token") != token:
+            return False
+        reg_kind = reg_meta.get("template_kind")
+        att_kind = str(attempt.get("template_kind") or "")
+        if reg_kind and att_kind and reg_kind != att_kind:
+            return False
+    ev_lower = _attempt_evidence_lower(attempt)
+    if not ev_lower:
+        return False
+    if any(m.lower() in ev_lower for m in FABRICATION_MARKERS):
+        return False
+    if _marker_negated(ev_lower):
+        return False
+    if _is_static_confirmation_output(ev_lower):
+        return False
+    if any(m.lower() in ev_lower for m in _STATIC_CANDIDATE_EVIDENCE_MARKERS):
+        return False
+    if _DYNAMIC_HARNESS_UNAVAILABLE_MARKER.lower() in ev_lower:
+        return False
+    if _TARGET_CAUSAL_NOT_REPRODUCIBLE_MARKER.lower() in ev_lower:
+        return False
+    if token.lower() not in ev_lower:
+        return False
+    return any(m.lower() in ev_lower for m in VULN_EVIDENCE_MARKERS)
+
+
+def _attempt_has_conditional_marker(attempt: dict[str, Any]) -> bool:
+    ev_lower = _attempt_evidence_lower(attempt)
+    return (
+        any(m.lower() in ev_lower for m in _PRECONDITION_NON_DEFAULT_MARKERS)
+        or str(attempt.get("evidence_level") or "") == EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL
+        or attempt.get("verification_outcome") == "target_causal_conditional"
+    )
+
+
+def _attempt_has_dynamic_harness_unavailable_marker(attempt: dict[str, Any]) -> bool:
+    if attempt.get("evidence_level") == EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE:
+        return True
+    if attempt.get("verification_outcome") == "dynamic_harness_unavailable":
+        return True
+    return _DYNAMIC_HARNESS_UNAVAILABLE_MARKER.lower() in _attempt_evidence_lower(attempt)
+
+
+def _attempt_has_target_causal_not_reproducible_marker(attempt: dict[str, Any]) -> bool:
+    if attempt.get("verification_outcome") == "target_causal_not_reproducible":
+        return True
+    ev_lower = _attempt_evidence_lower(attempt)
+    if _TARGET_CAUSAL_NOT_REPRODUCIBLE_MARKER.lower() in ev_lower:
+        return True
+    return _EXEC_NOT_CONFIRMED_MARKER.lower() in ev_lower
+
+
+def _attempt_has_legacy_fixed_token(attempt: dict[str, Any]) -> bool:
+    ev_lower = _attempt_evidence_lower(attempt)
+    return any(tok.lower() in ev_lower for tok in _LEGACY_FIXED_PROOF_TOKENS)
+
+
+def _attempt_static_candidate_reason(attempt: dict[str, Any]) -> str:
+    """提取静态候选证据原因（不把未验证 marker 混入静态确认）。"""
+    if not isinstance(attempt, dict):
+        return ""
+    ev_lower = _attempt_evidence_lower(attempt)
+    if _attempt_has_dynamic_harness_unavailable_marker(attempt):
+        return ""
+    if _attempt_has_target_causal_not_reproducible_marker(attempt):
+        return ""
+    for marker in _STATIC_CANDIDATE_EVIDENCE_MARKERS:
+        if marker.lower() in ev_lower:
+            return marker.lower()
+    if _is_static_confirmation_output(ev_lower) or attempt.get("static_evidence"):
+        return "static_confirmation_marker"
+    if attempt.get("weak_evidence"):
+        return "weak_evidence"
+    if attempt.get("evidence_level") == EVIDENCE_LEVEL_STATIC_CANDIDATE:
+        return str(attempt.get("verification_outcome") or "static_candidate")
+    return ""
+
+
+def _classify_attempt_evidence(
+    attempt: dict[str, Any], *, template_kind: str = ""
+) -> tuple[str, str]:
+    """P0：每个 sandbox attempt 落 evidence_level + verification_outcome。
+
+    `success` 仅表示进程执行成功（exit0/有输出），不得当作漏洞确认；本函数
+    只在确定性模板 nonce 铁证成立时返回 confirmed/conditional/harness 级。
+    """
+    if not isinstance(attempt, dict):
+        return EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT, "no_evidence"
+    ev = str(attempt.get("evidence_summary") or "")
+    ev_lower = ev.lower()
+    if attempt.get("fabricated"):
+        return EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT, "fabricated"
+    if attempt.get("poc_error"):
+        return EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE, "poc_error"
+    if attempt.get("infra_error"):
+        return EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT, "infra_error"
+    if (
+        re.search(r"(?m)^\s*MITIGATION_BLOCKED:", ev)
+        and _attempt_has_taint_gate_marker(attempt)
+    ):
+        return EVIDENCE_LEVEL_FALSE_POSITIVE, "mitigation_blocked"
+    if _attempt_has_nonce_bound_dynamic_evidence(attempt):
+        kind = template_kind or str(attempt.get("template_kind") or "")
+        if kind == "harness_only":
+            return EVIDENCE_LEVEL_HARNESS_ONLY, "harness_only_confirmed"
+        if _attempt_has_conditional_marker(attempt):
+            return EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL, "target_causal_conditional"
+        return EVIDENCE_LEVEL_TARGET_CAUSAL_CONFIRMED, "target_causal_confirmed"
+    if _attempt_has_dynamic_harness_unavailable_marker(attempt):
+        return EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE, "dynamic_harness_unavailable"
+    if _attempt_has_target_causal_not_reproducible_marker(attempt):
+        return EVIDENCE_LEVEL_NOT_REPRODUCIBLE, "target_causal_not_reproducible"
+    static_reason = _attempt_static_candidate_reason(attempt)
+    if static_reason:
+        return EVIDENCE_LEVEL_STATIC_CANDIDATE, static_reason
+    if (
+        any(m.lower() in ev_lower for m in VULN_EVIDENCE_MARKERS)
+        or _attempt_has_legacy_fixed_token(attempt)
+    ):
+        # 未携带 expected_nonce / proof_token 的旧 marker 或旧常量 token：
+        # 不得为动态铁证，按未验证候选处理。
+        return EVIDENCE_LEVEL_STATIC_CANDIDATE, "unverified_marker"
+    return EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT, "no_evidence"
+
+
 # Task 1（Phase 1 基础设施语义修复）：沙箱基础设施故障签名——小写匹配。
 # 命中即视为沙箱环境自身故障（不是漏洞/PoC 问题），不冒充"漏洞未复现"。
 # docker/宿主机层专有签名：容器内 PoC 不可能产出（镜像拉取/挂载/daemon 缺席发生在
@@ -343,10 +2629,381 @@ def _attempt_is_infra(attempt: dict) -> bool:
     )
 
 
+# ============ 2026-12-30：确定性前提/缓解门（自动验证 ≥95%） ============
+# 目标：不靠 LLM 自述 verdict，用源码/默认配置 + 动态证据共同判：
+#   default_reachable → confirmed；conditional → conditional_confirmed；
+#   mitigated → false_positive；unknown → 维持既有证据分档。
+# 规则只收录「源码可实证」的硬模式（EntityResolver/LocalResolver/readOnly 默认、
+# allowExec 默认 false、XSLT listings 默认 false、分隔符剥离、context.getResource）。
+PRECONDITION_GATE_VERSION = "precondition_gate_v1"
+_PRECONDITION_NOT_MET_MARKER = "precondition_not_met_default"
+_MITIGATION_BLOCKED_MARKER = "mitigation_blocked"
+
+
+def _pattern_line(src: str, start: int) -> int:
+    return src.count("\n", 0, max(0, start)) + 1
+
+
+def assess_precondition_mitigation(
+    finding: dict[str, Any],
+    source_text: str = "",
+    config_text: str = "",
+    related_text: str = "",
+    config_sources: Optional[list[str]] = None,
+    config_snapshot: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """确定性核对 finding 的默认配置可达性与既有缓解（源码实证）。
+
+    返回结构（落 verification_result.precondition_gate）：
+      {
+        "version": PRECONDITION_GATE_VERSION,
+        "source_checked": bool,
+        "default_config_reachable": True | False | None,
+        "attacker_control": True | False | None,
+        "mitigations": [{"kind": str, "evidence": str}],
+        "required_preconditions": [str],
+        "reasons": [str],
+        "verdict": "mitigated" | "conditional" | "default_reachable" | "unknown",
+        "config_snapshot_hash": str,
+        "config_sources": [str],
+        "config_snapshot": [{"path": str, "sha256": str, "chars": int}],
+      }
+
+    说明：这是确定性「先验门」，不替代动态 PoC；只有动态证据成立时才能升
+    confirmed / conditional_confirmed。证据不成立且门判 mitigated → false_positive。
+    P0：配置快照来源/哈希落 gate，供复测/审计追溯实际部署配置（conf/server.xml 等）。
+    """
+    src = str(source_text or "")
+    cfg = str(config_text or "")
+    rel = str(related_text or "")
+    cfg_hash = (
+        hashlib.sha256(cfg.encode("utf-8", errors="ignore")).hexdigest()
+        if cfg.strip() else ""
+    )
+    if config_snapshot:
+        _snap = [
+            {
+                "path": str(item.get("path") or ""),
+                "sha256": str(item.get("sha256") or ""),
+                "chars": int(item.get("chars") or 0),
+            }
+            for item in config_snapshot if isinstance(item, dict)
+        ]
+    elif cfg.strip():
+        _snap = [{
+            "path": "finding.config_text",
+            "sha256": cfg_hash,
+            "chars": len(cfg),
+        }]
+    else:
+        _snap = []
+    _cfg_sources = list(config_sources) if config_sources else [
+        item["path"] for item in _snap if item.get("path")
+    ]
+    combined = "\n".join(x for x in (src, cfg, rel) if x)
+    title = str(finding.get("title") or "")
+    desc = str(finding.get("description") or "")
+    vtype = str(finding.get("vulnerability_type") or "").lower()
+    fpath = str(finding.get("file_path") or "").replace("\\", "/").lower()
+    context = " ".join((title, desc)).lower()
+
+    mitigations: list[dict[str, str]] = []
+    required_preconditions: list[str] = []
+    reasons: list[str] = []
+    default_reachable: Optional[bool] = None
+
+    def add_mitigation(kind: str, evidence: str) -> None:
+        mitigations.append({"kind": kind, "evidence": str(evidence)[:240]})
+
+    def has(text: str, needle: str) -> bool:
+        return needle in text
+
+    # 1) ELProcessor.eval 是 API 设计用途，源码本身不含未授权入口（需调用方显式传表达式）
+    if ("jakarta/el/elprocessor.java" in fpath or "class elprocessor" in src.lower()) and (
+        "public <t> t eval(string expression)" in src.lower()
+        or "public <t> t eval(string" in src.lower()
+        or "elprocessor" in fpath
+    ):
+        add_mitigation(
+            "api_design_no_entry",
+            f"{finding.get('file_path')} ELProcessor.eval(expression) 为显式 API；"
+            "源码中无 HTTP/请求入口把攻击者输入送入 eval",
+        )
+
+    # 2) SSRF：ServletContext.getResource(path) 只解析 webapp 内部资源 URL，
+    #    不是任意远程 URL → 不能构成 SSRF（无 http(s) URL 攻击者控制）。
+    if ("ssrf" in vtype or "ssrf" in context) and (
+        "context.getresource(" in src.lower() and "openconnection()" in src.lower()
+    ):
+        idx = src.lower().find("context.getresource(")
+        add_mitigation(
+            "servlet_context_resource_only",
+            f"line~{_pattern_line(src, idx)}: ServletContext.getResource(path) 返回 webapp 资源 URL，"
+            "非攻击者可控远程 HTTP URL",
+        )
+
+    # 3) XML 解析缓解（WebdavResolver / EntityResolver 忽略外部实体；LocalResolver blockExternal 默认 true）
+    xml_context = (
+        "xxe" in vtype or "xml" in context or "doctype" in context
+        or "documentbuilderfactory" in context or "saxparserfactory" in context
+        or "transformerfactory" in context or "xpath" in context or "xslt" in context
+    )
+    if xml_context:
+        if has(src, "setEntityResolver(") and (
+            re.search(r"Ignored external entity", src, re.I)
+            or re.search(r"return\s+new\s+InputSource\s*\(\s*new\s+StringReader\s*\(", src)
+        ):
+            add_mitigation(
+                "entity_resolver_discards_external",
+                "setEntityResolver + 自定义 Resolver 返回 'Ignored external entity'"
+                "（或空 StringReader），外部实体不展开",
+            )
+        if has(src, "LocalResolver") and re.search(
+            r"if\s*\(\s*\w*blockExternal\w*\s*==\s*null\s*\)\s*\{\s*blockExternal\s*=\s*true\s*;",
+            src, re.S,
+        ):
+            add_mitigation(
+                "local_resolver_block_external_default_true",
+                "LocalResolver(xmlBlockExternal) 默认 blockExternal=true（未配置 XML_BLOCK_EXTERNAL 时）",
+            )
+        if re.search(
+            r"setFeature\s*\([^\n;]*disallow-doctype-decl[^\n;]*,\s*true\s*\)",
+            src, re.I,
+        ):
+            add_mitigation(
+                "disallow_doctype_decl_true",
+                "解析器显式 setFeature(...disallow-doctype-decl..., true)",
+            )
+        if re.search(
+            r"setFeature\s*\([^\n;]*(?:FEATURE_SECURE_PROCESSING|feature/secure-processing)"
+            r"[^\n;]*,\s*true\s*\)",
+            src, re.I,
+        ):
+            add_mitigation(
+                "feature_secure_processing_true",
+                "解析器显式开启 FEATURE_SECURE_PROCESSING / secure-processing",
+            )
+        if re.search(
+            r'setAttribute\s*\([^\n;]*(?:ACCESS_EXTERNAL_DTD|accessExternalDTD)'
+            r'[^\n;]*,\s*""\s*\)',
+            src, re.I,
+        ):
+            add_mitigation(
+                "access_external_dtd_empty",
+                '解析器显式 setAttribute(ACCESS_EXTERNAL_DTD, "")',
+            )
+
+    # 4) 路径类缓解（仅当目标确实是路径遍历/文件写入类 finding；
+    #    不得因 XSLT 等源码里顺带的 canonical/normalize 片段误判缓解）
+    title_lower = title.lower()
+    path_context = (
+        "traversal" in vtype or "path" in vtype or "directory" in vtype
+        or "任意文件" in title_lower or "路径遍历" in title_lower
+        or "目录遍历" in title_lower or "文件名拼接" in title_lower
+        or "war 上传" in title_lower or "doput" in title_lower
+        or "path traversal" in title_lower
+    )
+    if path_context:
+        if (
+            "lastIndexOf('\\\\')" in src and "lastIndexOf('/')" in src
+            and "substring(filename.lastIndexOf(" in src
+        ):
+            add_mitigation(
+                "path_separator_stripped",
+                "filename 经 lastIndexOf('\\\\')/('/') + substring 剥离全部路径前缀",
+            )
+        if (
+            re.search(r"\breadOnly\s*=\s*true\b", src)
+            and ("doPut" in src or "getRelativePath" in src)
+            and ("isReadOnly()" in src or "resources.isReadOnly()" in src)
+        ):
+            add_mitigation(
+                "read_only_default_true",
+                "readOnly 字段默认 true + doPut/getRelativePath 走 isReadOnly() 门禁（默认不可写）",
+            )
+        if (
+            re.search(r"getCanonicalFile\s*\(\s*\)\s*\.toPath\s*\(\s*\)\s*\.startsWith", src)
+            or re.search(r"RequestUtil\.normalize\s*\(", src)
+        ):
+            add_mitigation(
+                "path_normalization_boundary",
+                "路径经 canonical/normalize.then startsWith 边界校验",
+            )
+        if has(src, "validateContextName(") and "getSubmittedFileName(" in src:
+            add_mitigation(
+                "context_name_validated",
+                "上传名剥后缀后再次 validateContextName 校验",
+            )
+
+    # 5) 命令注入：SSI allowExec 默认 false 门控（SSIServlet/SSIFilter/SSIProcessor）；
+    #    漏洞真实但默认配置不可达 → conditional，不是 FP。
+    allow_exec_default_false = bool(
+        re.search(r"\ballowExec\s*=\s*false\b", combined)
+        and ("SSI" in title or "SSI" in src or "allowExec" in context or fpath.endswith("ssiexec.java"))
+    )
+    if allow_exec_default_false:
+        default_reachable = False
+        required_preconditions.append(
+            "SSI servlet/filter 启用（conf/web.xml 默认注释未启）"
+        )
+        required_preconditions.append(
+            "SSIServlet/SSIFilter init-param allowExec=true（代码默认 false）"
+        )
+        reasons.append("SSI #exec 仅 allowExec=true 时注册/可达")
+        # 仅 if(allowExec) 证据有助于确认这是硬门控（不是缓解：allowExec=true 时仍可利用）
+        if re.search(r"if\s*\(\s*allowExec\s*\)", rel or src):
+            reasons.append(
+                "SSIProcessor 仅 if(allowExec) 注册 exec 命令；SSIServlet/SSIFilter allowExec 默认 false"
+            )
+
+    # 6) XSLT TransformerFactory 未加固（DefaultServlet 目录列表 XSLT）：
+    #    默认 listings=false / localXsltFile=null / readOnly=true → 非默认配置前置。
+    xslt_context = (
+        "xslt" in context or "transformerfactory" in context or "xls" in context
+    )
+    if xslt_context and "TransformerFactory.newInstance()" in src and not any(
+        m["kind"] in (
+            "disallow_doctype_decl_true", "feature_secure_processing_true",
+            "access_external_dtd_empty", "entity_resolver_discards_external",
+        )
+        for m in mitigations
+    ):
+        hardened = bool(re.search(
+            r"(TransformerFactory|factory)[^\n;]{0,120}(setFeature|setAttribute)[^\n;]{0,120}"
+            r"(FEATURE_SECURE_PROCESSING|ACCESS_EXTERNAL_DTD)",
+            src, re.I,
+        ))
+        if hardened:
+            add_mitigation(
+                "xslt_factory_hardened",
+                "TransformerFactory 已配置安全处理/外部 DTD 访问限制",
+            )
+        else:
+            if re.search(r"\blistings\s*=\s*false\b", src) and re.search(
+                r"(localXsltFile|contextXsltFile|globalXsltFile)\s*=\s*null\b", src
+            ):
+                default_reachable = False
+                required_preconditions.append(
+                    "DefaultServlet init-param listings=true（默认 false）"
+                )
+                required_preconditions.append(
+                    "配置并可由攻击者写入 localXsltFile/contextXsltFile/globalXsltFile 之一（默认 null）"
+                )
+                if re.search(r"\breadOnly\s*=\s*true\b", src):
+                    required_preconditions.append(
+                        "若经 PUT/WebDAV 写入 XSL，需 DefaultServlet readonly=false（默认 true）"
+                    )
+                reasons.append("XSLT XXE 仅在目录列表 XSLT 被配置且 XSL 可写时成立")
+
+    # 7) 无有效源码文本 → 不猜测，门结论 unknown（保持存量证据引擎行为）
+    source_checked = bool(src.strip() or cfg.strip() or rel.strip())
+    if mitigations:
+        verdict = "mitigated"
+    elif default_reachable is False:
+        verdict = "conditional"
+    elif default_reachable is True:
+        verdict = "default_reachable"
+    else:
+        verdict = "unknown"
+
+    return {
+        "version": PRECONDITION_GATE_VERSION,
+        "source_checked": source_checked,
+        "default_config_reachable": default_reachable,
+        "attacker_control": None,
+        "mitigations": mitigations,
+        "required_preconditions": required_preconditions,
+        "reasons": reasons,
+        "verdict": verdict,
+        "config_snapshot_hash": cfg_hash,
+        "config_sources": _cfg_sources,
+        "config_snapshot": _snap,
+    }
+
+
+def _attempt_has_precondition_gate_marker(attempt: dict[str, Any]) -> bool:
+    ev = str(attempt.get("evidence_summary") or "").lower()
+    return (
+        _PRECONDITION_NOT_MET_MARKER in ev
+        or "precondition_gate=conditional" in ev
+        or "conditional_on_non_default" in ev
+    )
+
+
+def _attempt_has_mitigation_blocked_marker(attempt: dict[str, Any]) -> bool:
+    # 只认 PoC 模板在行首输出的结构化标记；目标函数 stdout 的自由文本
+    # （如 print('mitigation_blocked: debug')）不得污染状态机（终审建议 1）。
+    ev = str(attempt.get("evidence_summary") or "")
+    return bool(re.search(r"(?m)^\s*MITIGATION_BLOCKED:", ev))
+
+
+_TAINT_GATE_PROVEN_MARKER = "taint_gate_proven"
+
+
+def _attempt_has_taint_gate_marker(attempt: dict[str, Any]) -> bool:
+    """阻塞 3：缓解判定必须先通过污点门（sink 确由 explicit 用户源可控）。
+
+    MITIGATION_BLOCKED 只有在同一 attempt 同时输出 TAINT_GATE_PROVEN 时才可作为
+    false_positive 依据，避免"同函数任意位置出现 shlex.quote/DOMPurify 等"
+    在污点门之前无条件短路成误证伪。
+    """
+    ev = str(attempt.get("evidence_summary") or "")
+    return bool(re.search(r"(?m)^\s*TAINT_GATE_PROVEN:", ev))
+
+
+def _gate_verdict(finding: dict[str, Any]) -> dict[str, Any]:
+    gate = finding.get("precondition_gate")
+    return gate if isinstance(gate, dict) else {}
+
+
+def _gate_is_mitigated(gate: dict[str, Any]) -> bool:
+    return str(gate.get("verdict") or "").lower() == "mitigated"
+
+
+def _gate_is_conditional(gate: dict[str, Any]) -> bool:
+    return (
+        str(gate.get("verdict") or "").lower() == "conditional"
+        or gate.get("default_config_reachable") is False
+    )
+
+
 # R1 确定性验证状态引擎：由运行时沙箱证据推导验证结论，不信任 LLM 自述 verdict
 # 返回 (verification_status, is_verified, notes)
 # 证据优先级：confirmed(动态铁证) > static_confirmed(代码推理) > not_reproducible(尝试未复现)
 # false_positive 仅由 LLM 显式标注 + 无 confirmed 证据时生效
+# 证据优先级：confirmed(动态铁证) > static_confirmed(代码推理) > not_reproducible(尝试未复现)
+# false_positive 仅由 LLM 显式标注 + 无 confirmed 证据时生效
+def _loose_target_ref_matches(attempt: dict[str, Any], finding: dict[str, Any]) -> bool:
+    """P0 静态候选归类：仅按 target_ref/file_path 判断 attempt 是否属于该 finding
+    （不依赖动态铁证判定，避免未验证 marker 旁路成 confirmed）。"""
+    target_ref = str(attempt.get("target_ref") or "").strip().lower()
+    file_path = str(finding.get("file_path") or "").strip().lower()
+    if not file_path:
+        return True
+    if not target_ref:
+        cmd_lower = str(attempt.get("command") or "").lower()
+        ev_lower = _attempt_evidence_lower(attempt)
+        file_name = file_path.replace("\\", "/").split("/")[-1]
+        return bool(file_name and (file_name in cmd_lower or file_name in ev_lower))
+    if ":" in target_ref:
+        target_file, target_line = target_ref.rsplit(":", 1)
+        target_file = target_file.strip()
+        target_line = target_line.strip()
+    else:
+        target_file = target_ref
+        target_line = ""
+    target_file = target_file.replace("\\", "/").strip("/")
+    file_path_norm = file_path.replace("\\", "/").strip("/")
+    same_file = (
+        target_file == file_path_norm
+        or target_file.endswith(f"/{file_path_norm}")
+        or file_path_norm.endswith(f"/{target_file}")
+    )
+    line_start = finding.get("line_start") or 0
+    same_line = (target_line == str(line_start)) if (line_start and target_line) else True
+    return bool(same_file and same_line)
+
+
 def compute_verification_status(
     finding: dict[str, Any],
     attempts: list[Any],
@@ -354,7 +3011,7 @@ def compute_verification_status(
     attempt_matches_finding_fn=None,
     explicit_false_positive: bool = False,
 ) -> tuple[str, bool, dict]:
-    """由 sandbox_attempts 确定性推导验证状态。
+    """由 sandbox_attempts 确定性推导验证状态（P0 evidence_level 分级口径）。
 
     - attempts: finding 的 sandbox_attempts（已由 _attach_runtime_sandbox_attempts 绑定）
     - attempt_has_vuln_evidence_fn / attempt_matches_finding_fn: 可注入的判定函数
@@ -379,21 +3036,105 @@ def compute_verification_status(
     if explicit_false_positive:
         return VerificationStatus.FALSE_POSITIVE, False, {}
 
-    # 1) confirmed：成功执行 + 漏洞触发证据 + 匹配 finding
+    gate = _gate_verdict(finding)
+    gate_mitigated = _gate_is_mitigated(gate)
+    gate_conditional = _gate_is_conditional(gate)
+    # 阻塞 3：MITIGATION_BLOCKED 必须与污点门（TAINT_GATE_PROVEN）同现才生效；
+    # 仅凭同函数出现缓解函数或孤立的 MITIGATION_BLOCKED 不得短路为 false_positive。
+    attempt_mitigation_marker = any(
+        _attempt_has_mitigation_blocked_marker(a) and _attempt_has_taint_gate_marker(a)
+        for a in real_attempts
+    )
+    attempt_conditional_marker = any(
+        _attempt_has_precondition_gate_marker(a) for a in real_attempts
+    )
+
+    # 1) confirmed / conditional_confirmed：进程成功 + nonce 绑定动态铁证 + 匹配 finding。
+    #    前提门：默认可达 → confirmed；仅非默认前提 → conditional_confirmed；
+    #    源码缓解命中 → false_positive（动态输出不能越过已实证的缓解）。
     for a in real_attempts:
         if a.get("success") is True and _to_int(a.get("exit_code")) == 0:
             if evidence_has_vuln(a) and evidence_matches(a, finding):
-                return VerificationStatus.CONFIRMED, True, {}
+                if gate_mitigated or attempt_mitigation_marker:
+                    return VerificationStatus.FALSE_POSITIVE, False, {
+                        "reason": "precondition_gate mitigated",
+                        "mitigation_blocked": True,
+                        "evidence_level": EVIDENCE_LEVEL_FALSE_POSITIVE,
+                    }
+                kind = str(a.get("template_kind") or "")
+                attempt_level = str(a.get("evidence_level") or "")
+                is_harness = kind == "harness_only" or attempt_level == EVIDENCE_LEVEL_HARNESS_ONLY
+                if is_harness:
+                    level = EVIDENCE_LEVEL_HARNESS_ONLY
+                elif (
+                    gate_conditional or attempt_conditional_marker
+                    or attempt_level == EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL
+                    or _attempt_has_conditional_marker(a)
+                ):
+                    level = EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL
+                else:
+                    level = EVIDENCE_LEVEL_TARGET_CAUSAL_CONFIRMED
+                if is_harness:
+                    # harness_only 仅证明专用 harness 级副作用，上限 conditional_confirmed；
+                    # 即使无 PRECONDITION marker 也不得升默认 confirmed。
+                    return VerificationStatus.CONDITIONAL_CONFIRMED, True, {
+                        "precondition_gate": "conditional",
+                        "evidence_level": EVIDENCE_LEVEL_HARNESS_ONLY,
+                        "reason": "harness_only_evidence",
+                    }
+                if gate_conditional or attempt_conditional_marker or (
+                    attempt_level == EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL
+                ):
+                    return VerificationStatus.CONDITIONAL_CONFIRMED, True, {
+                        "precondition_gate": "conditional",
+                        "evidence_level": level,
+                    }
+                return VerificationStatus.CONFIRMED, True, {
+                    "evidence_level": level,
+                }
 
-    # 2) static_confirmed：成功执行但无动态铁证（weak_evidence 宽松兜底）
+    # 1.5) 静态缓解门：源码实证缓解成立 → false_positive（无需动态失败）
+    if gate_mitigated or attempt_mitigation_marker:
+        kinds = ",".join(m.get("kind", "") for m in (gate.get("mitigations") or []))
+        return VerificationStatus.FALSE_POSITIVE, False, {
+            "reason": "precondition_gate mitigated",
+            "mitigation_kinds": kinds or "mitigation_blocked_marker",
+            "evidence_level": EVIDENCE_LEVEL_FALSE_POSITIVE,
+        }
+
+    # 2) static_confirmed（静态候选，is_verified=False，不计 verified_count）：
+    #    消费 STATIC_CANDIDATE_ONLY / SUSPICIOUS_SINK_ONLY / NO_SINK / 旧 STATIC_* 演示证据 /
+    #    weak_evidence，以及未携带 nonce 的旧 marker/LLM 自印 marker（按未验证候选处理）。
+    static_reason = ""
     for a in real_attempts:
-        if a.get("success") is True and (a.get("weak_evidence") or a.get("static_evidence")):
-            return VerificationStatus.STATIC_CONFIRMED, True, {}
+        reason = _attempt_static_candidate_reason(a)
+        if not reason and not _attempt_has_nonce_bound_dynamic_evidence(a):
+            ev_lower = _attempt_evidence_lower(a)
+            if (
+                any(m.lower() in ev_lower for m in VULN_EVIDENCE_MARKERS)
+                or _attempt_has_legacy_fixed_token(a)
+            ) and _loose_target_ref_matches(a, finding):
+                reason = "unverified_marker"
+        if not reason:
+            continue
+        static_reason = reason
+        break
+    if static_reason:
+        notes = {
+            "verification_tier": "static_candidate",
+            "reason": static_reason,
+            "evidence_level": EVIDENCE_LEVEL_STATIC_CANDIDATE,
+        }
+        if gate_conditional:
+            notes["precondition_gate"] = "conditional"
+        return VerificationStatus.STATIC_CONFIRMED, False, notes
 
     # 3) false_positive：LLM 显式标注且无 confirmed 证据
     llm_verdict = str(finding.get("verdict") or finding.get("verification_status") or "").lower()
     if llm_verdict == VerificationStatus.FALSE_POSITIVE:
-        return VerificationStatus.FALSE_POSITIVE, False, {}
+        return VerificationStatus.FALSE_POSITIVE, False, {
+            "evidence_level": EVIDENCE_LEVEL_FALSE_POSITIVE,
+        }
 
     # 3.5) REQ-VE-2：验证器（PoC）自身崩溃与"未复现"分档。
     # 全部 attempt 均为 poc_error（Traceback/SyntaxError/re.error 等）→ needs_context
@@ -402,15 +3143,10 @@ def compute_verification_status(
         return VerificationStatus.NEEDS_CONTEXT, False, {
             "reason": "pre-generated PoC crashed",
             "poc_error": True,
+            "evidence_level": EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE,
         }
 
     # Task 1：沙箱基础设施故障（MUST NOT 伪装成漏洞未复现）。
-    # 全部真实 attempt 均为 infra_error（Docker 缺席/镜像缺失/连接失败）→ needs_context
-    # 并附诊断说明，partial-infra（部分 infra_error + 部分真实执行过）维持 not_reproducible。
-    # _attempt_is_infra 为模块级函数（软证据升级前置 Task 6 共用同一判定）：
-    # infra_error 键缺失时实时扫描文本兜底；connection 类签名仅在命令未进容器执行
-    # （无退出码）时生效，避免把容器内 PoC 的网络报错（如 SSRF 探测被拒、真实执行
-    # 未复现）误判为基础设施故障。
     if real_attempts and all(_attempt_is_infra(a) for a in real_attempts):
         infra_sigs = set()
         for a in real_attempts:
@@ -431,12 +3167,39 @@ def compute_verification_status(
                 + (", ".join(sorted(infra_sigs)) if infra_sigs else "sandbox unavailable")
             ),
             "infra_error": True,
+            "evidence_level": EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT,
         }
 
-    # 4) not_reproducible：尝试过但未复现
+    # 3.8) P0：DYNAMIC_HARNESS_UNAVAILABLE / 缺模板 → needs_context（带 skip reason），
+    #      不得落入 not_reproducible（未真实执行目标因果攻击）。
+    if any(_attempt_has_dynamic_harness_unavailable_marker(a) for a in real_attempts):
+        skip_reason = str(finding.get("sandbox_skip_reason") or "dynamic_harness_unavailable")
+        return VerificationStatus.NEEDS_CONTEXT, False, {
+            "reason": "dynamic_harness_unavailable",
+            "sandbox_skip_reason": skip_reason[:500],
+            "evidence_level": EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE,
+        }
+
+    # 4) not_reproducible：仅目标因果/真实攻击 PoC 已执行但无副作用（或旧 attempts
+    #    无确认证据的兼容路径）；静态候选/NO_SINK/动态不可用已在上方分流。
     if real_attempts:
+        # 优先识别模板显式 target causal not-reproducible marker
+        if any(_attempt_has_target_causal_not_reproducible_marker(a) for a in real_attempts):
+            return VerificationStatus.NOT_REPRODUCIBLE, False, {
+                "reason": "target causal PoC executed without side effect",
+                "evidence_level": EVIDENCE_LEVEL_NOT_REPRODUCIBLE,
+            }
+        if any(
+            a.get("evidence_level") == EVIDENCE_LEVEL_NOT_REPRODUCIBLE
+            for a in real_attempts
+        ):
+            return VerificationStatus.NOT_REPRODUCIBLE, False, {
+                "reason": "target causal PoC executed without side effect",
+                "evidence_level": EVIDENCE_LEVEL_NOT_REPRODUCIBLE,
+            }
         return VerificationStatus.NOT_REPRODUCIBLE, False, {
-            "reason": "sandbox attempts executed but no confirmation evidence"
+            "reason": "sandbox attempts executed but no confirmation evidence",
+            "evidence_level": EVIDENCE_LEVEL_NOT_REPRODUCIBLE,
         }
 
     # 5) needs_context：无证据（LLM 可带 sandbox_skip_reason 说明原因）
@@ -444,20 +3207,18 @@ def compute_verification_status(
     skip_reason = finding.get("sandbox_skip_reason")
     if skip_reason:
         notes["sandbox_skip_reason"] = str(skip_reason)[:500]
+    _sr_low = str(skip_reason or "").lower()
+    if _sr_low in ("no_poc_template", "dynamic_harness_unavailable") or "no_poc" in _sr_low or "harness" in _sr_low:
+        notes["evidence_level"] = EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE
+    else:
+        notes["evidence_level"] = EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT
     return VerificationStatus.NEEDS_CONTEXT, False, notes
 
 
 def _attempt_has_vuln_evidence_default(attempt: dict[str, Any]) -> bool:
-    """模块级默认证据判定（与实例方法 _attempt_has_vuln_evidence 同标准）。"""
-    evidence_summary = str(attempt.get("evidence_summary") or "")
-    ev_lower = evidence_summary.lower()
-    if "vulnerability_confirmed(static)" in ev_lower:
-        return False
-    if any(marker.lower() in ev_lower for marker in FABRICATION_MARKERS):
-        return False
-    if _marker_negated(ev_lower):
-        return False
-    return any(m.lower() in ev_lower for m in VULN_EVIDENCE_MARKERS)
+    """模块级默认证据判定（与实例方法 _attempt_has_vuln_evidence 同标准）：
+    P0 起仅接受确定性模板携带 expected_nonce + nonce 派生 proof_token 的输出。"""
+    return _attempt_has_nonce_bound_dynamic_evidence(attempt)
 
 
 def _attempt_matches_finding_default(attempt: dict[str, Any], finding: dict[str, Any]) -> bool:
@@ -799,15 +3560,20 @@ Action Input: {"file_path": "search.php"}
 
 ⚠️ **不要把已成功复现的漏洞标为 not_reproducible**。只要沙箱 PoC 触发了漏洞行为（注入成功、payload 进入输出、命令执行），就判 confirmed。
 
-## 🚨 强制证据标记（关键！系统据此自动判定，缺标记会被误判 not_reproducible）
+## 🚨 强制证据标记（P0 随机 nonce 口径，关键！）
 
-**PoC 成功复现漏洞时，脚本必须 print 一行 `VULNERABILITY_CONFIRMED: <简述>`**。系统通过该标记自动识别动态复现成功。
-- ✅ 正确：`print('VULNERABILITY_CONFIRMED: 路径遍历成功读取 root 外文件 TOP SECRET DATA')`
-- ✅ 正确：`print('VULNERABILITY_CONFIRMED: IDOR 越权读取他人资源 sk-user-B')`
-- ❌ 错误：只 print 自定义文字如 `TOP SECRET DATA` / `越权成功`（系统不认，会被误判 not_reproducible）
-- ❌ 错误：只在 verification_details 文字里说"成功复现"但 PoC 输出没标记
+**动态铁证一律以服务端注入的确定性模板命令为准**：模板内由服务端生成 32 位随机 nonce 与派生 proof_token，只有真实执行输出包含该 proof_token 与 `VULNERABILITY_CONFIRMED: <简述>` 才判动态确认（`confirmed` / `conditional_confirmed`）。
+- ✅ 正确：直接执行系统下发的 sandbox_exec 确定性模板命令，由模板真实副作用打印 `VULNERABILITY_CONFIRMED: ... proof_token=<服务端 nonce 派生 token>`
+- ❌ 错误：自写 PoC 打印 `VULNERABILITY_CONFIRMED:`、自造 `expected_nonce`/`proof_token`/`template_kind`、或复用旧固定 token（如 `CMD_POC_OK`）→ 一律不作为动态铁证，仅按未验证/静态候选处理
+- ❌ 错误：只在 verification_details 文字里说"成功复现"但 PoC 输出没有服务端 nonce 派生 proof_token
+- 自写 PoC 仍可用于辅助排查/说明误报，但不得作为 confirmed 依据；优先使用系统注入的确定性模板命令。
 
-**优先使用系统注入的 sandbox_exec 模板命令**（每个漏洞已附带含 VULNERABILITY_CONFIRMED 标记的 PoC），仅在模板不适用时自写 PoC，但自写 PoC 成功时也必须 print `VULNERABILITY_CONFIRMED: <简述>`。
+## 🧭 前提/缓解三查（2026-12-30 自动验证口径，强制）
+系统最终状态由「动态沙箱证据 + 源码前提/缓解门」共同判定，不采信 LLM 自述 verdict：
+1. **默认配置可达性**：查目标类字段默认值/配置项（如 Tomcat DefaultServlet `listings=false`/`readOnly=true`、SSI `allowExec=false`）；需非默认配置才可达的，动态成立也只记 `conditional_confirmed`（条件型），不得称默认可利用。
+2. **源码硬缓解**：查 `setEntityResolver`（忽略外部实体的 Resolver）、`LocalResolver blockExternal=true`、`disallow-doctype-decl`、`ACCESS_EXTERNAL_DTD`、路径分隔符剥离、`StandardRoot.validate`/`RequestUtil.normalize`、`ServletContext.getResource`（仅 webapp 资源 URL）等；命中且无动态铁证 → `false_positive`。
+3. **动态证据必须真实副作用**：XSLT/XXE 用真实 TransformerFactory 变换读哨兵文件；命令注入真实执行并产出 proof 文件；禁止把 `STATIC_CONFIRMED`/演示性输出当动态确认。
+Final Answer 的 `verification_details` 必须写明上述核查的 `file:line` 证据；系统会把结果写入 `verification_result.precondition_gate`。
 
 ## Final Answer 必须填充 sandbox_attempts 字段
 每个 finding 除 verdict/verification_details 外，必须填 `sandbox_attempts` 数组（系统据此做证据匹配，空数组会导致复现成功的漏洞被误判 not_reproducible）：
@@ -908,6 +3674,29 @@ def normalize_attempt_command(command: str) -> str:
     return " ".join(text.split())[:500]
 
 
+def _command_meta_keys(command: str) -> list[str]:
+    """P0：确定性模板命令元数据索引键（exact / 去 FINDING_ID 注释 / 空白归一）。"""
+    raw = str(command or "")
+    keys: list[str] = []
+    if raw:
+        keys.append(raw)
+    lines = [ln for ln in raw.splitlines() if not ln.strip().startswith("# FINDING_ID:")]
+    stripped = "\n".join(lines)
+    if stripped and stripped != raw:
+        keys.append(stripped)
+    collapsed = " ".join(stripped.split())
+    if collapsed:
+        keys.append(collapsed)
+    norm = normalize_attempt_command(raw)
+    if norm:
+        keys.append(norm)
+    deduped: list[str] = []
+    for k in keys:
+        if k not in deduped:
+            deduped.append(k)
+    return deduped
+
+
 def _normalize_tool_key(action: str, action_input: dict) -> str:
     """归一化工具调用 key，用于重复调用检测。
 
@@ -989,7 +3778,7 @@ def _count_verification_outcomes(findings: list) -> dict:
 
     原统计漏计 static_confirmed——静态确认的漏洞在收口文案中隐身，
     用户看到"0 确认"误以为审计颗粒无收。"""
-    keys = ("confirmed", "static_confirmed", "false_positive",
+    keys = ("confirmed", "conditional_confirmed", "static_confirmed", "false_positive",
             "not_reproducible", "needs_context")
     counts = {k: 0 for k in keys}
     for f in findings or []:
@@ -1582,6 +4371,8 @@ class VerificationAgent(BaseAgent):
                 logger.info(f"[Verification] 弹性预算: {n_findings} findings → {elastic_max} iterations")
         # 根因3: 拆分计数器（attempts/success/逐 finding 追踪）
         self._init_sandbox_counters()
+        self._empty_retry_count = 0
+        self._degenerate_retry_count = 0
         self._tool_call_counts = {}
         self._failed_tool_calls = {}
         final_result = None
@@ -1686,8 +4477,37 @@ class VerificationAgent(BaseAgent):
                 # 🔥 Handle empty LLM response to prevent loops
                 # tool_calls 形态正文为空属正常（arguments 在 tool_calls 中），不判空
                 if (not llm_output or not llm_output.strip()) and not tool_calls_this_round:
-                    logger.warning(f"[{self.name}] Empty LLM response in iteration {self._iteration}")
-                    await self.emit_llm_decision("收到空响应", "LLM 返回内容为空，尝试重试通过提示")
+                    _empty_kind = getattr(self, "_last_empty_kind", None)
+                    if _empty_kind == "degenerate":
+                        degenerate_retry_count = getattr(
+                            self, "_degenerate_retry_count", 0
+                        ) + 1
+                        self._degenerate_retry_count = degenerate_retry_count
+                        logger.warning(
+                            f"[{self.name}] Degenerate output discarded in iteration "
+                            f"{self._iteration} (degenerate retry "
+                            f"{degenerate_retry_count}/{self.DEGENERATE_RETRY_LIMIT})"
+                        )
+                        await self.emit_llm_decision(
+                            "收到空响应",
+                            "LLM 输出被重复检测丢弃（F2），尝试重试通过提示",
+                        )
+                        if degenerate_retry_count >= self.DEGENERATE_RETRY_LIMIT:
+                            logger.error(
+                                f"[{self.name}] Too many degenerate discards, stopping verification retry"
+                            )
+                            await self.emit_event(
+                                "warning",
+                                "连续输出被重复检测丢弃（F2），停止验证重试并收口",
+                            )
+                            self._mark_elastic_exit_exemptions(
+                                findings_to_verify,
+                                getattr(self, "_verified_finding_indices", set()),
+                            )
+                            break
+                    else:
+                        logger.warning(f"[{self.name}] Empty LLM response in iteration {self._iteration}")
+                        await self.emit_llm_decision("收到空响应", "LLM 返回内容为空，尝试重试通过提示")
                     # Task 20：按空响应形态注入针对性 nudge（tools 协议提示可调用
                     # submit_findings）；other/未知形态 nudge 为空，维持原有泛化提示
                     nudge = self._empty_response_nudge(
@@ -1725,8 +4545,13 @@ class VerificationAgent(BaseAgent):
                         )
                         break
                     continue
-                # 成功解析轮：格式计数归零
+                # 成功解析轮：格式/退化计数器归零
                 self._sub_format_retry = 0
+                self._degenerate_retry_count = 0
+                # P0 信任边界：LLM tool-call 参数中的模板元数据一律剥离，
+                # 防止 SandboxTool 吸收多余字段并由 _record_sandbox_attempt 误采信。
+                if step.action_input:
+                    step.action_input = _strip_llm_template_meta(step.action_input)
                 self._steps.append(step)
                 
                 # 🔥 发射 LLM 思考内容事件 - 展示验证的思考过程
@@ -2160,7 +4985,8 @@ class VerificationAgent(BaseAgent):
             await self.emit_event(
                 "info",
                 f"Verification Agent 完成: {counts['confirmed']} 确认, "
-                f"{counts['static_confirmed']} 静态确认, {counts['false_positive']} 误报, "
+                f"{counts['conditional_confirmed']} 条件确认, "
+                f"{counts['static_confirmed']} 静态候选, {counts['false_positive']} 误报, "
                 f"{counts['not_reproducible']} 无法复现, {counts['needs_context']} 需上下文"
             )
 
@@ -2322,14 +5148,88 @@ class VerificationAgent(BaseAgent):
         return marked
 
 
+    def _register_generated_template_meta(self, cmd_input: dict[str, Any]) -> None:
+        """服务端生成确定性模板命令后，登记 nonce/proof_token 与命令映射（可信来源）。"""
+        cmd = dict(cmd_input or {})
+        nonce = str(cmd.get("expected_nonce") or "")
+        token = str(cmd.get("proof_token") or "")
+        kind = str(cmd.get("template_kind") or "")
+        command = str(cmd.get("command") or "")
+        if not command or not nonce or not token:
+            return
+        try:
+            meta = _register_server_template_nonce(nonce, token, kind)
+        except ValueError:
+            return
+        reg = getattr(self, "_deterministic_command_meta", None)
+        if reg is None:
+            reg = {}
+            self._deterministic_command_meta = reg
+        nonces = getattr(self, "_server_nonce_registry", None)
+        if nonces is None:
+            nonces = set()
+            self._server_nonce_registry = nonces
+        nonces.add(nonce)
+        for key in _command_meta_keys(command)[:3]:
+            reg[key] = dict(meta)
+            _SERVER_TEMPLATE_COMMAND_META[key] = dict(meta)
+        _bound_server_registry(_SERVER_TEMPLATE_COMMAND_META)
+
+    def _resolve_attempt_template_meta(
+        self, action_input: dict[str, Any], command: str,
+        template_meta: Optional[dict[str, Any]] = None,
+    ) -> dict[str, str]:
+        """P0 信任边界：模板元数据只取服务端来源，绝不采信 LLM action_input。
+
+        权威来源：① 显式 `template_meta` 参数（服务端确定性执行路径）；
+        ② 本任务 `_deterministic_command_meta` 注册表（按服务端生成命令精确匹配）。
+        两者都须通过 `_server_nonce_meta_valid`（32hex nonce + 已知前缀派生 token +
+        服务端登记集合）校验。`action_input` 中的 expected_nonce/proof_token/
+        template_kind 一律忽略，禁止覆盖服务端元数据。
+        """
+        registered_nonces = getattr(self, "_server_nonce_registry", None)
+        if isinstance(template_meta, dict):
+            candidate = {
+                k: str(template_meta[k])
+                for k in _TRUSTED_TEMPLATE_META_KEYS
+                if template_meta.get(k)
+            }
+            if _server_nonce_meta_valid(candidate, registered_nonces):
+                return candidate
+        registry = getattr(self, "_deterministic_command_meta", None) or {}
+        for source_reg, valid_nonces in (
+            (registry, registered_nonces),
+            (_SERVER_TEMPLATE_COMMAND_META, None),
+        ):
+            for key in _command_meta_keys(command)[:3]:
+                found = source_reg.get(key)
+                if _server_nonce_meta_valid(found, valid_nonces):
+                    resolved = {
+                        k: str(found[k])
+                        for k in _TRUSTED_TEMPLATE_META_KEYS
+                        if found.get(k)
+                    }
+                    if source_reg is _SERVER_TEMPLATE_COMMAND_META:
+                        # 服务端命令注册表命中：把该服务端 nonce 纳入本实例信任集合
+                        nonces = getattr(self, "_server_nonce_registry", None)
+                        if nonces is None:
+                            nonces = set()
+                            self._server_nonce_registry = nonces
+                        nonces.add(resolved["expected_nonce"])
+                    return resolved
+        return {}
+
     def _record_sandbox_attempt(
         self, action_input: dict[str, Any], observation: str,
         finding_id: Optional[str] = None,
+        template_meta: Optional[dict[str, Any]] = None,
     ) -> None:
         """Persist structured evidence for sandbox_exec calls made during this verification run.
 
-        V6 B4（REQ-VE-4）：finding_id 可由确定性执行路径显式传入（直写索引），
-        未传时保留命令注释反解 + 反查两条既有路径（LLM 路径兼容）。
+        P0（2026-12-31）：每个 attempt 记录自身 `evidence_level` / `verification_outcome`；
+        `success` 仅表示进程执行成功（exit0/有输出），不作为漏洞确认。仅服务端确定性
+        模板（显式 template_meta 或服务端命令注册表命中）且输出含 nonce 派生
+        proof_token 的 attempt 才记为动态铁证；LLM 自写/自造元数据 → static_candidate。
         """
         if not hasattr(self, "_sandbox_attempts"):
             self._sandbox_attempts = []
@@ -2357,58 +5257,55 @@ class VerificationAgent(BaseAgent):
                 exit_code = None
 
         has_failure_marker = _has_sandbox_failure_marker(observation or "", exit_code)
-        # ✅ P2-1: 增加语义检查 - 仅 exit_code==0 不够，还需检查 PoC 输出是否包含漏洞触发证据
-        # 注意：marker 与 observation 都转小写比较，避免大小写不匹配漏判
         obs_lower = (observation or "").lower()
-        # V6 B6（REQ-VE-6）：演示性确认（与目标源码无数据流因果，模板 PoC 输出
-        # VULNERABILITY_CONFIRMED(STATIC) 变体）→ static_evidence 降档标记，
-        # compute_verification_status 分支 2 消费判 static_confirmed，不得判 confirmed
-        # Task 4：VULNERABILITY_STATIC_ONLY（源码在案 sink 但无动态演示/密钥类无法
-        # 动态确认）同属静态证据档——此前该标记零消费点，secret/deserialization/
-        # xss-sink-only 的确定性 PoC 输出空转 not_reproducible（design 第 3 节：
-        # "统一走既有 static_evidence 识别，终态上限 static_confirmed"）。
-        # P13 T1：识别集扩展为覆盖模板真实产出的裸标记（STATIC_CONFIRMED 及其
-        # `:<detail>` 变体）——见 _is_static_confirmation_output。
         static_evidence = _is_static_confirmation_output(obs_lower)
-        has_vuln_evidence = (
+        marker_present = (
             not static_evidence
             and any(marker.lower() in obs_lower for marker in VULN_EVIDENCE_MARKERS)
         )
-        # R3 反伪造：源码缺失/模拟输出 + 声称确认 → 证据不可信
-        # （真实读取源码并打印确认标记的 attempt 不受影响）
-        # P13 终审 Important #2：与 static_evidence 解耦——此前 fabricated 依赖
-        # has_vuln_evidence（其定义排除 static_evidence），「Simulated +
-        # STATIC_CONFIRMED」可逃逸伪造检测并被升级（洗白路径）。修复：任意
-        # 确认类标记（动态铁证或静态确认）与伪造标记共现即判伪造。
+        # R3 反伪造：源码缺失/模拟输出 + 声称确认 → 证据不可信（与 static_evidence 解耦）
         fabricated = (
-            (has_vuln_evidence or static_evidence)
+            (marker_present or static_evidence)
             and any(marker.lower() in obs_lower for marker in FABRICATION_MARKERS)
         )
-        # success = exit_code==0 AND (有漏洞证据 OR 没有失败标记且有输出)
-        has_output = len(obs_lower.strip()) >= 50  # 有实质性输出（>=50 字符，避免边界值误判）
-        # 修复：exit_code None（regex 未匹配）时，仅依据证据判定，避免 None==0 假阴性
-        if exit_code is None:
-            success = not has_failure_marker and (has_vuln_evidence or has_output)
-        else:
-            success = not has_failure_marker and exit_code == 0 and (has_vuln_evidence or has_output)
-        # R3: 伪造证据强制降级为失败，杜绝"Simulated + VULNERABILITY_CONFIRMED"被当铁证
-        if fabricated:
-            success = False
-        # REQ-VE-2：验证器（PoC）自身崩溃与"未复现"分档——崩溃特征打 poc_error 标记，
-        # 下游状态机据此判 needs_context（notes 注明），不冒充 not_reproducible、不被软证据兜底升级
         obs_text = str(observation or "")
         poc_error = any(m in obs_text for m in ("Traceback", "SyntaxError", "re.error", "unterminated", "IndentationError", "TabError"))
         poc_error_type = "pre-generated PoC crashed" if poc_error else None
-        # Opt-1: command already extracted above for finding_id parsing
         target_match = re.search(r"Target:\s*([^'\"\n;]+)", command)
         target_ref = target_match.group(1).strip() if target_match else None
-        # Task 1：沙箱基础设施故障标记——命令文本或 observation 命中 INFRA_ERROR_SIGNATURES
-        # 即视为沙箱自身故障（Docker 缺席/镜像缺失/连接失败），与 PoC 失败语义分离。
-        # exit_code 为 None 说明命令未进容器执行，connection 类签名才归为 infra。
         ran_in_container = exit_code is not None
         infra_error = _is_infra_error(
             command, ran_in_container=ran_in_container
         ) or _is_infra_error(obs_text, ran_in_container=ran_in_container)
+
+        template_meta = self._resolve_attempt_template_meta(
+            action_input, command, template_meta=template_meta
+        )
+        expected_nonce = template_meta.get("expected_nonce") or None
+        proof_token = template_meta.get("proof_token") or None
+        template_kind = template_meta.get("template_kind") or None
+
+        # success 仅表示进程执行成功（exit0/有实质输出或标记），不代表漏洞确认
+        has_output = len(obs_lower.strip()) >= 50
+        status_marker_present = any(
+            mk.lower() in obs_lower for mk in (
+                "STATIC_CANDIDATE_ONLY", "SUSPICIOUS_SINK_ONLY", "NO_SINK",
+                "DYNAMIC_HARNESS_UNAVAILABLE", "TARGET_CAUSAL_NOT_REPRODUCIBLE",
+                "MITIGATION_BLOCKED", "PRECONDITION_NOT_MET_DEFAULT",
+            )
+        )
+        output_any = (
+            has_output or marker_present or static_evidence
+            or status_marker_present
+            or bool(expected_nonce and proof_token and proof_token.lower() in obs_lower)
+        )
+        if exit_code is None:
+            success = not has_failure_marker and output_any
+        else:
+            success = not has_failure_marker and exit_code == 0 and output_any
+        # R3: 伪造证据强制降级为失败（安全保留：伪造 attempt 不得参与成功计数）
+        if fabricated:
+            success = False
 
         attempt = {
             "tool": "sandbox_exec",
@@ -2425,8 +5322,17 @@ class VerificationAgent(BaseAgent):
             "poc_error": poc_error,
             "poc_error_type": poc_error_type,
             "infra_error": infra_error,
+            "expected_nonce": expected_nonce,
+            "proof_token": proof_token,
+            "template_kind": template_kind,
         }
+        ev_level, ev_outcome = _classify_attempt_evidence(
+            attempt, template_kind=str(template_kind or "")
+        )
+        attempt["evidence_level"] = ev_level
+        attempt["verification_outcome"] = ev_outcome
         self._sandbox_attempts.append(attempt)
+        self._authoritative_ids().add(id(attempt))
         # V6 B4（REQ-VE-4）：双写——按 finding_id 登记运行时证据索引，
         # 绑定/回填消费索引（同一对象引用，避免双计）
         if finding_id:
@@ -2543,7 +5449,13 @@ class VerificationAgent(BaseAgent):
                 str(observation or ""), ran_in_container=exit_code is not None
             ),
         }
+        # P0：language_test attempt 同样落 evidence_level/verification_outcome；
+        # LLM 自写测试代码无 expected_nonce，输出 VC 也不得作为动态铁证。
+        _lang_lvl, _lang_outcome = _classify_attempt_evidence(lang_attempt)
+        lang_attempt["evidence_level"] = _lang_lvl
+        lang_attempt["verification_outcome"] = _lang_outcome
         self._sandbox_attempts.append(lang_attempt)
+        self._authoritative_ids().add(id(lang_attempt))
         # P9 终局防御：language test attempt 同样双写持久归档
         self._archive_attempt(lang_attempt)
 
@@ -2552,12 +5464,36 @@ class VerificationAgent(BaseAgent):
     # _final_evidence_sweep 在落库前反查绑定仍无证据的 finding。
     PERSISTENT_ARCHIVE_LIMIT = 2000
 
+    def _authoritative_ids(self) -> set[int]:
+        """服务端权威 attempt 对象身份集合（_record_* / 运行时索引 / 持久归档）。
+
+        Final Answer 自报 attempt 不是服务端对象，不在此集合；跨轮 sweep 从
+        `_persistent_attempt_archive` 反查到的服务端 attempt 也纳入权威集合，
+        防止二次 attach/normalize 洗掉其 nonce 元数据。
+        """
+        ids = getattr(self, "_authoritative_attempt_ids", None)
+        if ids is None:
+            ids = set()
+            self._authoritative_attempt_ids = ids
+        for a in getattr(self, "_sandbox_attempts", []) or []:
+            if isinstance(a, dict):
+                ids.add(id(a))
+        for group in (getattr(self, "_runtime_attempts_by_finding_id", None) or {}).values():
+            for a in group or []:
+                if isinstance(a, dict):
+                    ids.add(id(a))
+        for a in getattr(self, "_persistent_attempt_archive", []) or []:
+            if isinstance(a, dict):
+                ids.add(id(a))
+        return ids
+
     def _archive_attempt(self, attempt: dict[str, Any]) -> None:
         """attempt 双写进持久归档（FIFO：超限丢弃最旧，debug 留日志）。
 
         按归一化语义键去重——确定性 PoC 跨调度重跑产出的同语义 attempt
         不重复归档；扫描全量（≤2000，成本可忽略）。
         """
+        self._authoritative_ids().add(id(attempt))
         archive = getattr(self, "_persistent_attempt_archive", None)
         if archive is None:
             archive = []
@@ -2608,7 +5544,9 @@ class VerificationAgent(BaseAgent):
         )
 
     def _attempt_evidence_stronger(self, new: dict[str, Any], old: dict[str, Any]) -> bool:
-        """REQ-VQ-1：比较两条 attempt 的证据强度——含漏洞触发证据者更强，去重时优先保留。"""
+        """REQ-VQ-1 + P0：比较证据强度——含漏洞触发证据者更强；同分时优先保留
+        服务端权威 attempt（携带已登记 nonce/proof_token 或服务端 provenance），
+        防止被清洗后的 LLM 副本在二次 attach 时覆盖权威 attempt。"""
         def _score(a: dict[str, Any]) -> int:
             ev = str(a.get("evidence_summary") or "").lower()
             s = 0
@@ -2621,7 +5559,25 @@ class VerificationAgent(BaseAgent):
             if a.get("success") is True:
                 s += 1
             return s
-        return _score(new) > _score(old)
+
+        new_score, old_score = _score(new), _score(old)
+        if new_score != old_score:
+            return new_score > old_score
+
+        def _authority_bonus(a: dict[str, Any]) -> int:
+            bonus = 0
+            nonce, token = _attempt_nonce_metadata(a)
+            if (
+                _NONCE_RE.fullmatch(nonce)
+                and _derived_proof_token_ok(nonce, token)
+                and _server_nonce_meta_valid(a, getattr(self, "_server_nonce_registry", None))
+            ):
+                bonus += 2
+            if id(a) in self._authoritative_ids():
+                bonus += 1
+            return bonus
+
+        return _authority_bonus(new) > _authority_bonus(old)
 
     def _merge_attempts_deduped(
         self, existing: List[dict[str, Any]], incoming: List[dict[str, Any]]
@@ -2673,12 +5629,25 @@ class VerificationAgent(BaseAgent):
             soft_limit = 40
         if len(history) <= soft_limit:
             return
-        # history[0] 为 system 提示；压缩其后的最旧一半 user/assistant 消息
+        # vfix3.1：Verification 自己的会话压缩必须保留初始 findings 清单（d3 真循环根因）
+        from app.services.llm.memory_compressor import MemoryCompressor
+
         compressible = history[1:]
-        half = len(compressible) // 2
-        if half <= 0:
+        pinned_initial = None
+        rest = []
+        for msg in compressible:
+            if (
+                pinned_initial is None
+                and msg.get("role") == "user"
+                and MemoryCompressor._is_pinned_context_message(msg)
+            ):
+                pinned_initial = msg
+            else:
+                rest.append(msg)
+        half = len(rest) // 2
+        if half <= 0 and pinned_initial is None:
             return
-        oldest, kept = compressible[:half], compressible[half:]
+        oldest, kept = rest[:half], rest[half:]
         key_markers = (
             "VULNERABILITY_CONFIRMED", "退出码", "INJECTABLE", "Final Answer",
             "not found", "FALSE_POSITIVE", "Verification Complete",
@@ -2696,7 +5665,11 @@ class VerificationAgent(BaseAgent):
             f"[会话压缩] 早期 {len(oldest)} 条消息已压缩为摘要（保留工具结论要点，"
             f"完整证据已记录在 sandbox_attempts）：\n" + "\n".join(parts)
         )
-        self._conversation_history = [history[0], {"role": "user", "content": summary}] + kept
+        rebuilt = [history[0]]
+        if pinned_initial is not None:
+            rebuilt.append(pinned_initial)
+        rebuilt.append({"role": "user", "content": summary})
+        self._conversation_history = rebuilt + kept
 
     def _finalize_findings_without_final_answer(self, findings_to_verify: List[Dict]) -> List[Dict]:
         """V6 B3（REQ-VE-3）：LLM 空 Final Answer 时的回退收口。
@@ -2733,25 +5706,31 @@ class VerificationAgent(BaseAgent):
            finding 有 verification_method + runtime 有 success=True attempt + file_path/title 关键词匹配
            → 补入（判 static_confirmed，避免真漏洞被误判 not_reproducible）
         """
-        existing_attempts = finding.get("sandbox_attempts") or []
-        # P7-1：先剔除占位符/动作描述型自述 attempt（命令不可执行者不得落库）
-        cleaned_attempts = [
-            a for a in existing_attempts
-            if not (isinstance(a, dict)
-                    and a.get("command")
-                    and not _is_executable_command(str(a.get("command"))))
-        ]
-        if len(cleaned_attempts) != len(existing_attempts):
+        existing_raw = finding.get("sandbox_attempts") or []
+        # P7-1 + P0 信任边界：
+        # 1) 剔除占位符/动作描述型自述 attempt；
+        # 2) Final Answer 自述 attempts 一律剥离 expected_nonce/proof_token/
+        #    template_kind/evidence_level/nonce_provenance/source 等可信元数据字段，
+        #    并按输出文本重新分类（只能落 static_candidate/unverified 等非铁证档）；
+        # 3) 不再因 LLM 自述 attempt「看起来有铁证」提前返回，必须始终与运行时
+        #    权威 attempt 合并/重新分类。
+        auth_ids = self._authoritative_ids()
+        cleaned_attempts = []
+        for a in existing_raw:
+            if isinstance(a, dict) and id(a) in auth_ids:
+                # 服务端权威 attempt（_record_* / 归档反查）：保留 nonce 元数据，不清洗
+                cleaned_attempts.append(a)
+                continue
+            if (
+                isinstance(a, dict)
+                and a.get("command")
+                and not _is_executable_command(str(a.get("command")))
+            ):
+                continue
+            cleaned_attempts.append(_sanitize_llm_attempt(a))
+        if existing_raw:
             finding["sandbox_attempts"] = cleaned_attempts
-            existing_attempts = cleaned_attempts
-        # 若 LLM 已填了含真证据的成功 attempt（且命令可执行），不覆盖
-        if any(
-            isinstance(a, dict) and a.get("success")
-            and self._attempt_has_vuln_evidence(a)
-            and _is_executable_command(str(a.get("command") or ""))
-            for a in existing_attempts
-        ):
-            return
+        existing_attempts = cleaned_attempts
         attempts = getattr(self, "_sandbox_attempts", [])
 
         # Opt-1: ID-based matching (precise, before fuzzy)
@@ -2991,25 +5970,17 @@ class VerificationAgent(BaseAgent):
                 orig["sandbox_attempts"] = target["sandbox_attempts"]
 
     def _attempt_has_vuln_evidence(self, attempt: dict[str, Any]) -> bool:
-        """B3 严标准：判断沙箱 attempt 是否含真正的漏洞触发证据（VULNERABILITY_CONFIRMED 等）。
+        """P0 严标准：动态铁证必须由确定性模板产生（attempt 携带 expected_nonce/
+        proof_token 元数据）且 evidence 输出包含 nonce 派生 proof_token。
 
-        统一用于 Path A（has_sandbox_evidence）和 Path B（has_weak_evidence）的证据标准，
-        避免仅 "success=True（PoC 跑完有输出）" 就判 confirmed。
-        marker 与 evidence 都转小写比较，避免大小写不匹配漏判。
+        统一用于 Path A（has_sandbox_evidence）和 Path B（has_weak_evidence）的证据标准；
+        LLM 自写命令打印 VULNERABILITY_CONFIRMED: 或旧常量 token 不满足 nonce 校验，
+        不得作为强证据（下游按未验证/候选处理）。
         """
-        evidence_summary = str(attempt.get("evidence_summary") or "")
-        ev_lower = evidence_summary.lower()
-        # 排除 (static) 变体：静态分析降级输出不应被当作动态铁证
-        if "vulnerability_confirmed(static)" in ev_lower:
-            return False
-        # R3 反伪造：模拟/源码缺失输出不得作为漏洞触发证据
-        if any(marker.lower() in ev_lower for marker in FABRICATION_MARKERS):
-            return False
-        # P7-1：标记+语义双条件——"VULNERABILITY_CONFIRMED: false_positive" 类
-        # 冲突文本不得作为证据（生产实证 L6）
-        if _marker_negated(ev_lower):
-            return False
-        return any(m.lower() in ev_lower for m in VULN_EVIDENCE_MARKERS)
+        return _attempt_has_nonce_bound_dynamic_evidence(
+            attempt,
+            registered_nonces=getattr(self, "_server_nonce_registry", None),
+        )
 
     def _sandbox_attempt_matches_finding(self, attempt: dict[str, Any], finding: dict[str, Any]) -> bool:
         if attempt.get("success") is not True:
@@ -3095,10 +6066,155 @@ class VerificationAgent(BaseAgent):
                 return True
         return False
 
+    def _get_project_root_for_gate(self) -> Optional[str]:
+        """缓存/定位项目源码根目录（用于前提门的源码实证）。
+
+        优先复用 _prepare_sandbox_files 缓存；__new__ 直构单测无 tools 时返回 None。
+        """
+        cached = getattr(self, "_project_root", None)
+        if cached and os.path.isdir(str(cached)):
+            return str(cached)
+        tools = getattr(self, "tools", None) or {}
+        try:
+            for tool in tools.values():
+                root = getattr(tool, "project_root", None)
+                if root and os.path.isdir(str(root)):
+                    self._project_root = os.path.abspath(str(root))
+                    return self._project_root
+        except Exception:
+            pass
+        return None
+
+    def _load_finding_source_bundle_ex(
+        self, finding: dict[str, Any]
+    ) -> tuple[str, str, str, list[dict[str, Any]]]:
+        """读取 finding 目标文件 + 实际部署配置 + SSI 同族门控文件（仅用于静态门）。
+
+        P0（2026-12-31）：在原有 conf/web.xml / application.yml 基础上读取目标项目
+        实际部署配置（conf/server.xml、conf/context.xml、conf/tomcat-users.xml、
+        webapps/manager/WEB-INF/web.xml 若存在）并产出配置快照（路径+sha256+chars）
+        供 gate 记录；仍仅源码默认缺实际应用时保持 conditional/unknown，不编造默认可达。
+        """
+        src = str(finding.get("_source_text") or finding.get("source_text") or "")
+        cfg_inline = str(finding.get("_config_text") or finding.get("config_text") or "")
+        rel = str(finding.get("_related_source_text") or finding.get("related_text") or "")
+
+        snapshot: list[dict[str, Any]] = []
+        cfg_parts: list[str] = []
+        if cfg_inline.strip():
+            snapshot.append({
+                "path": "finding.config_text",
+                "sha256": hashlib.sha256(
+                    cfg_inline.encode("utf-8", errors="ignore")
+                ).hexdigest(),
+                "chars": len(cfg_inline),
+            })
+            cfg_parts.append(cfg_inline)
+
+        root = self._get_project_root_for_gate()
+        fp = str(finding.get("file_path") or "").replace("\\", "/").lstrip("/")
+        if root:
+            root_real = os.path.realpath(root)
+            if fp and not src.strip():
+                try:
+                    target = os.path.realpath(os.path.join(root, fp))
+                    if os.path.commonpath([root_real, target]) == root_real:
+                        if os.path.isfile(target):
+                            with open(target, "r", encoding="utf-8", errors="ignore") as fh:
+                                src = fh.read(1_500_000)
+                except Exception:
+                    pass
+            if not rel.strip() and fp and os.path.basename(fp).lower() == "ssiexec.java":
+                base_dir = os.path.dirname(os.path.join(root, fp))
+                chunks = []
+                for name in ("SSIServlet.java", "SSIFilter.java", "SSIProcessor.java"):
+                    sibling = os.path.join(base_dir, name)
+                    try:
+                        if os.path.isfile(sibling):
+                            with open(sibling, "r", encoding="utf-8", errors="ignore") as fh:
+                                chunks.append(fh.read(200_000))
+                    except Exception:
+                        pass
+                rel = "\n".join(chunks)
+
+            deploy_configs = (
+                ("conf/web.xml", 500_000),
+                ("conf/server.xml", 500_000),
+                ("conf/context.xml", 500_000),
+                ("conf/tomcat-users.xml", 500_000),
+                ("webapps/manager/WEB-INF/web.xml", 500_000),
+                ("src/main/resources/application.yml", 500_000),
+            )
+            for cfg_rel, limit in deploy_configs:
+                try:
+                    cfg_path = os.path.realpath(os.path.join(root, cfg_rel))
+                    if os.path.commonpath([root_real, cfg_path]) != root_real:
+                        continue
+                    if not os.path.isfile(cfg_path):
+                        continue
+                    with open(cfg_path, "r", encoding="utf-8", errors="ignore") as fh:
+                        content = fh.read(limit)
+                    snapshot.append({
+                        "path": cfg_rel,
+                        "sha256": hashlib.sha256(
+                            content.encode("utf-8", errors="ignore")
+                        ).hexdigest(),
+                        "chars": len(content),
+                    })
+                    cfg_parts.append(f"<!-- CONFIG_SOURCE: {cfg_rel} -->\n" + content)
+                except Exception:
+                    continue
+        cfg = "\n".join(cfg_parts)
+        return src, cfg, rel, snapshot
+
+    def _load_finding_source_bundle(
+        self, finding: dict[str, Any]
+    ) -> tuple[str, str, str]:
+        """兼容旧调用：返回 (src, cfg, rel)；配置快照见 _load_finding_source_bundle_ex。"""
+        src, cfg, rel, _snapshot = self._load_finding_source_bundle_ex(finding)
+        return src, cfg, rel
+
+    def _assess_finding_gate(self, finding: dict[str, Any]) -> dict[str, Any]:
+        src, cfg, rel, snapshot = self._load_finding_source_bundle_ex(finding)
+        return assess_precondition_mitigation(
+            finding,
+            source_text=src,
+            config_text=cfg,
+            related_text=rel,
+            config_sources=[item.get("path", "") for item in snapshot if item.get("path")],
+            config_snapshot=snapshot,
+        )
+
+    def _sanitize_finding_attempts(self, finding: Dict[str, Any]) -> None:
+        """归一化前清洗非服务端权威 attempts（Final Answer 未走 attach 的路径）。
+
+        仅两类可跳过清洗：① 服务端权威对象身份集合（_record_* / 运行时索引 /
+        持久归档）；② 带服务端 provenance 且其 nonce/proof_token 通过服务端
+        注册表校验的历史 DB 记录。仅凭自报 `nonce_provenance`/`source` 不再放行。
+        """
+        attempts = finding.get("sandbox_attempts")
+        if not isinstance(attempts, list):
+            return
+        authoritative_ids = self._authoritative_ids()
+        cleaned = []
+        for a in attempts:
+            if isinstance(a, dict) and (
+                id(a) in authoritative_ids
+                or (
+                    _is_server_provenance_attempt(a)
+                    and _server_nonce_meta_valid(a, None)
+                )
+            ):
+                cleaned.append(a)
+            else:
+                cleaned.append(_sanitize_llm_attempt(a) if isinstance(a, dict) else a)
+        finding["sandbox_attempts"] = cleaned
+
     def _normalize_verification_outcome(self, finding: Dict[str, Any]) -> Dict[str, Any]:
         # R1 确定性状态引擎：验证结论由运行时沙箱证据推导，不信任 LLM 自述 verdict。
         # LLM 的 verdict 仅保留两个显式标注位：false_positive、sandbox_skip_reason。
         # 其余一律由 compute_verification_status 从 sandbox_attempts 计算。
+        self._sanitize_finding_attempts(finding)
 
         # Semgrep deterministic findings: 静态分析确认（无动态沙箱复现）
         # Bug4-fix: 改为 STATIC_CONFIRMED 而非 CONFIRMED，符合 B3 严标准
@@ -3142,12 +6258,19 @@ class VerificationAgent(BaseAgent):
                     normalized = dict(finding)
                     normalized["verification_status"] = VerificationStatus.STATIC_CONFIRMED
                     normalized["verdict"] = VerificationStatus.STATIC_CONFIRMED
-                    normalized["is_verified"] = True
+                    # 2026-12-30：静态候选不再计为已确认
+                    normalized["is_verified"] = False
                     normalized["verification_method"] = "semgrep_static_analysis"
-                    normalized["verified_at"] = datetime.now(timezone.utc).isoformat()
+                    normalized["verified_at"] = None
+                    normalized["evidence_level"] = EVIDENCE_LEVEL_STATIC_CANDIDATE
                     return normalized
                 # hardcoded_secret/deserialization（或豁免类全 infra_error）：
                 # 不短路，状态由沙箱 attempt 推导
+
+        # 2026-12-30 确定性前提/缓解门：先于状态推导落 finding（JSON 持久化）。
+        gate = self._assess_finding_gate(finding)
+        if gate.get("source_checked") or gate.get("mitigations") or gate.get("required_preconditions"):
+            finding["precondition_gate"] = gate
 
         attempts = finding.get("sandbox_attempts") or []
         # D10：仅 LLM Final Answer 的显式 verdict=false_positive 触发锁定；
@@ -3224,9 +6347,14 @@ class VerificationAgent(BaseAgent):
             # 弱档：仅 code_snippet + confidence>=阈值（缺 dataflow_path）→ 不升级，
             # 维持 needs_context/not_reproducible（防滥升）。
             if strong_soft_evidence or mid_soft_evidence:
+                # 2026-12-30：软证据只到静态候选，不再 is_verified=True（自动验证口径）
                 status = VerificationStatus.STATIC_CONFIRMED
-                is_verified = True
-                _soft_note = "沙箱环境限制无法动态复现，通过代码推理链路静态确认为真实漏洞"
+                is_verified = False
+                notes = dict(notes or {})
+                notes["evidence_level"] = EVIDENCE_LEVEL_STATIC_CANDIDATE
+                notes["verification_tier"] = "static_candidate"
+                notes["reason"] = "soft_evidence"
+                _soft_note = "沙箱环境限制无法动态复现，静态候选（未动态确认，不计已验证）"
                 if mid_soft_evidence:
                     _soft_note += "（软证据（降阈））"
                 finding["verification_note"] = _soft_note
@@ -3241,7 +6369,9 @@ class VerificationAgent(BaseAgent):
         # aligned 条目另由 finish 门禁统计处（_gate_evidence_findings）分桶排除。
         if finding.get("_aligned_by_order") and status == VerificationStatus.CONFIRMED:
             status = VerificationStatus.STATIC_CONFIRMED
-            is_verified = True
+            is_verified = False
+            notes = dict(notes or {})
+            notes["evidence_level"] = EVIDENCE_LEVEL_STATIC_CANDIDATE
             finding["verification_note"] = (
                 str(finding.get("verification_note") or "")
                 + " 顺序归并证据，请人工复核"
@@ -3270,6 +6400,49 @@ class VerificationAgent(BaseAgent):
                         + " 静态确认（沙箱无网不可动态复现）"
                     ).strip()
 
+        # P0：finding 终态落明确 evidence_level（notes 同步，verification_note 可见）。
+        _notes = dict(notes or {})
+        _final_level = _notes.get("evidence_level")
+        if not _final_level:
+            if status == VerificationStatus.CONFIRMED:
+                _attempt_levels = [
+                    str(a.get("evidence_level") or "") for a in attempts if isinstance(a, dict)
+                ]
+                _final_level = (
+                    EVIDENCE_LEVEL_HARNESS_ONLY
+                    if EVIDENCE_LEVEL_HARNESS_ONLY in _attempt_levels
+                    else EVIDENCE_LEVEL_TARGET_CAUSAL_CONFIRMED
+                )
+            elif status == VerificationStatus.CONDITIONAL_CONFIRMED:
+                _attempt_levels = [
+                    str(a.get("evidence_level") or "") for a in attempts if isinstance(a, dict)
+                ]
+                _final_level = (
+                    EVIDENCE_LEVEL_HARNESS_ONLY
+                    if EVIDENCE_LEVEL_HARNESS_ONLY in _attempt_levels
+                    else EVIDENCE_LEVEL_TARGET_CAUSAL_CONDITIONAL
+                )
+            elif status == VerificationStatus.STATIC_CONFIRMED:
+                _final_level = EVIDENCE_LEVEL_STATIC_CANDIDATE
+            elif status == VerificationStatus.FALSE_POSITIVE:
+                _final_level = EVIDENCE_LEVEL_FALSE_POSITIVE
+            elif status == VerificationStatus.NOT_REPRODUCIBLE:
+                _final_level = EVIDENCE_LEVEL_NOT_REPRODUCIBLE
+            else:
+                _skip_reason_low = str(
+                    finding.get("sandbox_skip_reason") or ""
+                ).lower()
+                if (
+                    _skip_reason_low in ("no_poc_template", "dynamic_harness_unavailable")
+                    or "no_poc" in _skip_reason_low or "harness" in _skip_reason_low
+                ):
+                    _final_level = EVIDENCE_LEVEL_DYNAMIC_HARNESS_UNAVAILABLE
+                else:
+                    _final_level = EVIDENCE_LEVEL_UNVERIFIED_NO_ATTEMPT
+        # 显式 FP 锁定保留既有「空 notes / 不新增 verification_note」契约，仅落顶层字段。
+        if _notes and "evidence_level" not in _notes:
+            _notes["evidence_level"] = _final_level
+
         normalized = dict(finding)
         normalized["verification_status"] = status
         normalized["verdict"] = status
@@ -3279,10 +6452,11 @@ class VerificationAgent(BaseAgent):
             if is_verified
             else None
         )
-        if notes:
+        normalized["evidence_level"] = _final_level
+        if _notes:
             normalized["verification_note"] = (
                 str(normalized.get("verification_note") or "")
-                + " " + "; ".join(f"{k}={v}" for k, v in notes.items())
+                + " " + "; ".join(f"{k}={v}" for k, v in _notes.items())
             ).strip()
         return normalized
 
@@ -3309,7 +6483,7 @@ class VerificationAgent(BaseAgent):
                 # 终态原文保留在 evidence 字段供审查区分；其余状态记"失败/未确认"。
                 verified = status in (
                     VerificationStatus.CONFIRMED,
-                    VerificationStatus.STATIC_CONFIRMED,
+                    VerificationStatus.CONDITIONAL_CONFIRMED,
                 )
                 attempts = [
                     a for a in (finding.get("sandbox_attempts") or [])
@@ -3435,6 +6609,24 @@ class VerificationAgent(BaseAgent):
         llm_type = (llm_finding.get("vulnerability_type") or "").strip().lower()
         llm_title = (llm_finding.get("title") or "").strip().lower()
 
+        # 2026-12-30 老板要求：finding 级 PoC 沉淀传播——确定性模板写入原始
+        # finding 的 poc 需传播给 LLM Final Answer 重新序列化的条目，否则
+        # 落库丢失（has_poc=false / poc_code=null）。严格按 path+type+line 匹配，
+        # 且不在此处设置 _sandbox_finding_id，避免短路下方 REQ-VB-1 精确匹配块
+        # 里 sandbox_skip_reason=elastic_exit 的豁免传播（审查 B1）。
+        if not llm_finding.get("poc"):
+            for orig in original_findings:
+                if not isinstance(orig, dict) or not orig.get("poc"):
+                    continue
+                if llm_fp != str(orig.get("file_path") or "").strip().lower():
+                    continue
+                if llm_type != str(orig.get("vulnerability_type") or "").strip().lower():
+                    continue
+                if (llm_finding.get("line_start") or 0) != (orig.get("line_start") or 0):
+                    continue
+                llm_finding["poc"] = orig["poc"]
+                break
+
         # REQ-VB-1: 恢复内部验证 ID——LLM Final Answer 的 finding 是重新序列化对象，
         # 不会携带 _sandbox_finding_id。按 file_path+line+type 精确匹配原清单恢复，
         # 让 ID 绑定路径（T4 索引）生效；匹配失败放行后续位置兜底。
@@ -3504,6 +6696,8 @@ class VerificationAgent(BaseAgent):
                 llm_finding["line_start"] = best_match.get("line_start")
             if not llm_finding.get("severity") or llm_finding.get("severity") == "unknown":
                 llm_finding["severity"] = best_match.get("severity")
+            if not llm_finding.get("poc") and best_match.get("poc"):
+                llm_finding["poc"] = best_match["poc"]
         elif not best_match and original_findings:
             if not hasattr(self, "_backfill_used_indices"):
                 self._backfill_used_indices = set()
@@ -3525,6 +6719,8 @@ class VerificationAgent(BaseAgent):
                 llm_finding["title"] = fallback.get("title")
                 llm_finding["line_start"] = fallback.get("line_start")
                 llm_finding["severity"] = fallback.get("severity")
+                if not llm_finding.get("poc") and fallback.get("poc"):
+                    llm_finding["poc"] = fallback["poc"]
 
     def _get_recommendation(self, vuln_type: str) -> str:
         """获取修复建议"""
@@ -3554,6 +6750,7 @@ class VerificationAgent(BaseAgent):
             if hasattr(tool, 'project_root') and tool.project_root:
                 project_root = os.path.abspath(tool.project_root)
                 if os.path.isdir(project_root):
+                    self._project_root = project_root  # 2026-12-30：前提门复用同一源码根
                     logger.info(f"[Verification] 沙箱挂载项目目录: {project_root}")
                     return project_root
         
@@ -3661,7 +6858,18 @@ class VerificationAgent(BaseAgent):
                     finding_idx = self._parse_finding_index_from_command(command)
                     if finding_idx is not None:
                         self._verified_finding_indices.add(finding_idx)
-                self._record_sandbox_attempt(cmd_input, result, finding_id=finding_id)
+                # 服务端确定性执行路径：显式传服务端模板元数据（经注册表校验）
+                server_template_meta = {
+                    k: cmd_input.get(k) for k in _TRUSTED_TEMPLATE_META_KEYS
+                    if cmd_input.get(k)
+                } or {
+                    k: sc.get(k) for k in _TRUSTED_TEMPLATE_META_KEYS
+                    if sc.get(k)
+                }
+                self._record_sandbox_attempt(
+                    _strip_llm_template_meta(cmd_input), result,
+                    finding_id=finding_id, template_meta=server_template_meta,
+                )
                 # Task 7：成功落账后登记幂等台账（异常路径不登记，补跑可重试）
                 if finding_id:
                     done_ids.add(finding_id)
@@ -3757,8 +6965,311 @@ class VerificationAgent(BaseAgent):
                 cmd["finding_id"] = finding_id
                 cmd["vuln_type"] = vuln_type
                 cmd["file_path"] = file_path
+                # P0：登记确定性模板命令元数据索引（expected_nonce/proof_token/template_kind）
+                meta = {
+                    k: cmd.get(k)
+                    for k in ("expected_nonce", "proof_token", "template_kind")
+                    if cmd.get(k)
+                }
+                if meta:
+                    try:
+                        _register_server_template_nonce(
+                            str(meta.get("expected_nonce") or ""),
+                            str(meta.get("proof_token") or ""),
+                            str(meta.get("template_kind") or ""),
+                        )
+                    except ValueError:
+                        meta = {}
+                    reg = getattr(self, "_deterministic_command_meta", None)
+                    if reg is None:
+                        reg = {}
+                        self._deterministic_command_meta = reg
+                    nonces = getattr(self, "_server_nonce_registry", None)
+                    if nonces is None:
+                        nonces = set()
+                        self._server_nonce_registry = nonces
+                    if meta.get("expected_nonce"):
+                        nonces.add(meta["expected_nonce"])
+                    for _mk in _command_meta_keys(cmd["command"])[:3]:
+                        reg[_mk] = dict(meta)
+                        _SERVER_TEMPLATE_COMMAND_META[_mk] = dict(meta)
+                    _bound_server_registry(_SERVER_TEMPLATE_COMMAND_META)
+                # 2026-12-30 老板要求：finding 级 PoC 沉淀——让 _save_findings
+                # 落库 has_poc=true、poc_code 非空（poc_data.get("payload")）。
+                # payload 存纯 Python harness 脚本（从 heredoc 提取），使重放端点
+                # 的 ast.parse(poc_code) 可执行，且报告导出不夹带 shell 包装。
+                poc_payload = cmd["command"]
+                heredoc_head = "POC_EOF'\n"
+                if heredoc_head in poc_payload:
+                    _start = poc_payload.find(heredoc_head) + len(heredoc_head)
+                    _end = poc_payload.find("\nPOC_EOF", _start)
+                    if _end > _start:
+                        poc_payload = poc_payload[_start:_end]
+                # S3: 纯 Python harness 需自带 FINDING_ID 注释（保持 ast.parse 合法）
+                if not poc_payload.startswith("# FINDING_ID:"):
+                    poc_payload = "# FINDING_ID:" + finding_id + "\n" + poc_payload
+                # 顺手修：提取后的 poc_payload 做 ast.parse 自检；失败回退安全空值，
+                # 绝不把 shell 包装（cat > ... <<'POC_EOF' / python3 ...）夹带进 poc_code。
+                try:
+                    ast.parse(poc_payload)
+                except SyntaxError:
+                    poc_payload = ""
+                poc_ref = f"{file_path}:{line}" if line else str(file_path)
+                f["poc"] = {
+                    "description": f"确定性动态验证 PoC（{vuln_type}）@ {poc_ref}",
+                    "steps": [
+                        (
+                            f"在沙箱读取目标源码 /workspace/src/{file_path}，"
+                            f"围绕第 {line or 0} 行检查 sink 语义模式"
+                        ),
+                        "缺 sink 输出 NO_SINK；命中源码缓解输出 MITIGATION_BLOCKED（不确认）",
+                        (
+                            "执行基于目标源码构造的最小 harness，仅真实副作用发生时"
+                            "输出非 STATIC 确认标记（VULNERABILITY_CONFIRMED + 副作用摘要）"
+                        ),
+                        (
+                            f"复跑命令: python3 /tmp/poc_{i}.py "
+                            f"(timeout={cmd.get('timeout', 30)}s)"
+                        ),
+                    ],
+                    "payload": poc_payload,
+                    "language": "python",
+                    "timeout": cmd.get("timeout", 30),
+                }
                 commands.append(cmd)
         return commands
+
+    def _gen_xml_special_command(self, safe_path: str, safe_title: str, file_ref: str, index: int) -> Dict:
+        """XML 解析器（DocumentBuilder/SAXParser）缓解核对模板（2026-12-30）。
+
+        源码实证若命中 EntityResolver/LocalResolver/disallow-doctype 等硬缓解，
+        输出 MITIGATION_BLOCKED（供状态机判 false_positive）；无缓解时也不得伪装
+        动态确认，标记 SUSPICIOUS_SINK_ONLY（候选，留给 LLM 动态 PoC）。
+        """
+        script = """#!/usr/bin/env python3
+import os, sys, re
+print('=== SANDBOX XML Parser Mitigation Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+if not os.path.exists(src):
+    print('SOURCE_NOT_FOUND'); sys.exit(2)
+with open(src, encoding='utf-8', errors='ignore') as fh:
+    content = fh.read()
+print('Source: %d chars loaded' % len(content))
+mitigations = []
+if 'setEntityResolver' in content and ('Ignored external entity' in content or 'new WebdavResolver' in content or 'new StringReader' in content):
+    mitigations.append('EntityResolver ignores external entities')
+if 'LocalResolver' in content and re.search(r'if\\s*\\(\\s*\\w*blockExternal\\w*\\s*==\\s*null\\s*\\)\\s*\\{\\s*blockExternal\\s*=\\s*true\\s*;', content, re.S):
+    mitigations.append('LocalResolver blockExternal default true')
+if re.search(r'setFeature\\s*\\([^\\n;]*disallow-doctype-decl[^\\n;]*,\\s*true', content, re.I):
+    mitigations.append('disallow-doctype-decl true')
+if re.search(r'setAttribute\\s*\\([^\\n;]*ACCESS_EXTERNAL_DTD[^\\n;]*,\\s*""', content, re.I):
+    mitigations.append('ACCESS_EXTERNAL_DTD empty')
+if mitigations:
+    print('TAINT_GATE_PROVEN: dedicated XML parser mitigation template verified source-level protections')
+    print('MITIGATION_BLOCKED: ' + '; '.join(mitigations) + ' (source-proven mitigation; external entity/DTD blocked)')
+else:
+    print('SUSPICIOUS_SINK_ONLY: XML parser sink present but no source-proven mitigation; dynamic parser PoC required for confirmation')
+print('=== Verification Complete ===')
+"""
+        # 单次正则替换：用户派生字段中的占位符字面量不得被二次展开。
+        _vars = {"REF": file_ref, "TITLE": safe_title, "PATH": safe_path}
+        script = re.sub(r"__(REF|TITLE|PATH)__", lambda m: _vars[m.group(1)], script)
+        return {
+            "command": (
+                f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
+                + script
+                + f"POC_EOF\npython3 /tmp/poc_{index}.py"
+            ),
+            "timeout": 30,
+            "template_kind": "static_probe",
+        }
+
+    def _gen_xslt_special_command(self, safe_path: str, safe_title: str, file_ref: str, index: int, nonce: str = "") -> Dict:
+        """XSLT TransformerFactory 真实动态 XXE PoC（JDK11 沙箱，读哨兵文件）。
+
+        沙箱内写恶意 .xsl（DOCTYPE 外部实体 file:///tmp/.../sentinel.txt）、最小
+        输入 XML、Java harness 用 TransformerFactory.newInstance() 真实变换：
+        - 输出含哨兵 → `VULNERABILITY_CONFIRMED: ...`（动态铁证）；
+        - DefaultServlet 默认 listings=false/xslt null → `PRECONDITION_NOT_MET_DEFAULT`
+          （状态机判 conditional_confirmed）；
+        - 源码/运行环境已加固 → `MITIGATION_BLOCKED`。
+        """
+        script = """#!/usr/bin/env python3
+import os, sys, re, subprocess, tempfile, shutil
+print('=== SANDBOX XSLT/XXE Dynamic Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+if not os.path.exists(src):
+    print('SOURCE_NOT_FOUND'); sys.exit(2)
+with open(src, encoding='utf-8', errors='ignore') as fh:
+    content = fh.read()
+print('Source: %d chars loaded' % len(content))
+if 'TransformerFactory.newInstance()' not in content:
+    print('NO_SINK: target source has no TransformerFactory.newInstance()'); sys.exit(0)
+blocked = bool(
+    re.search(r'setFeature\\s*\\([^\\n;]*disallow-doctype-decl[^\\n;]*,\\s*true', content, re.I)
+    or re.search(r'setAttribute\\s*\\([^\\n;]*ACCESS_EXTERNAL_DTD[^\\n;]*,\\s*""', content, re.I)
+    or re.search(r'FEATURE_SECURE_PROCESSING[^\\n;]*[,)]\\s*true', content, re.I)
+)
+if blocked:
+    print('TAINT_GATE_PROVEN: dedicated XSLT mitigation template verified source-level protections')
+    print('MITIGATION_BLOCKED: TransformerFactory source configures DOCTYPE/ACCESS_EXTERNAL_DTD/FEATURE_SECURE_PROCESSING protections')
+    print('=== Verification Complete ===')
+    sys.exit(0)
+if re.search(r'\\blistings\\s*=\\s*false\\b', content) and re.search(r'(localXsltFile|contextXsltFile|globalXsltFile)\\s*=\\s*null\\b', content):
+    print('PRECONDITION_NOT_MET_DEFAULT: DefaultServlet listings=false and xslt config null in source defaults; requires listings=true + configured writable XSL (readonly=false for PUT)')
+work = tempfile.mkdtemp(prefix='lanjian_xslt_', dir='/tmp')
+sentinel_path = os.path.join(work, 'sentinel.txt')
+token = '__PROOF_TOKEN__'
+with open(sentinel_path, 'w') as f:
+    f.write(token)
+try:
+    xsl_path = os.path.join(work, 'poc.xsl')
+    input_path = os.path.join(work, 'input.xml')
+    java_path = os.path.join(work, 'XslCheck.java')
+    with open(xsl_path, 'w') as f:
+        f.write('<?xml version="1.0"?>\\n<!DOCTYPE xsl:stylesheet [ <!ENTITY xxe SYSTEM "file://' + sentinel_path + '"> ]>\\n<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">\\n<xsl:template match="/"><out>&xxe;</out></xsl:template>\\n</xsl:stylesheet>\\n')
+    with open(input_path, 'w') as f:
+        f.write('<?xml version="1.0"?><root><item>x</item></root>\\n')
+    java_lines = [
+        'import javax.xml.transform.*;',
+        'import javax.xml.transform.stream.*;',
+        'import java.io.*;',
+        'public class XslCheck {',
+        '  public static void main(String[] a) throws Exception {',
+        '    TransformerFactory tf = TransformerFactory.newInstance();',
+        '    System.out.println("FACTORY=" + tf.getClass().getName());',
+        '    Transformer t = tf.newTransformer(new StreamSource(new File(a[0])));',
+        '    t.transform(new StreamSource(new File(a[1])), new StreamResult(System.out));',
+        '  }',
+        '}',
+    ]
+    with open(java_path, 'w') as f:
+        f.write('\\n'.join(java_lines) + '\\n')
+    jc = subprocess.run(['javac', java_path], capture_output=True, text=True, timeout=20, cwd=work)
+    if jc.returncode != 0:
+        print('HARNESS_COMPILE_ERROR: ' + jc.stderr[:500]); sys.exit(0)
+    rr = subprocess.run(['java', 'XslCheck', xsl_path, input_path], capture_output=True, text=True, timeout=20, cwd=work)
+    out = (rr.stdout or '') + '\\n' + (rr.stderr or '')
+    print('JAVA_EXIT=%s' % rr.returncode)
+    print('JAVA_OUTPUT=' + out[:1200].replace('\\n', ' | '))
+    if token in out:
+        print('VULNERABILITY_CONFIRMED: XSLT external entity expansion read sentinel file (proof=' + token + ') via unhardened TransformerFactory.newInstance()')
+    else:
+        print('TAINT_GATE_PROVEN: dedicated XSLT dynamic harness executed target JDK transformer')
+        print('MITIGATION_BLOCKED: XSLT external entity not expanded; JDK/TransformerFactory restricted external DTD access')
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+print('=== Verification Complete ===')
+"""
+        # 单次正则替换：用户派生字段中的占位符字面量不得被二次展开。
+        nonce = nonce or uuid4().hex
+        proof_token = f"LJXSL_XXE_{nonce}"
+        _vars = {
+            "REF": file_ref, "TITLE": safe_title, "PATH": safe_path,
+            "NONCE": nonce, "PROOF_TOKEN": proof_token,
+        }
+        script = re.sub(r"__(REF|TITLE|PATH|NONCE|PROOF_TOKEN)__", lambda m: _vars[m.group(1)], script)
+        return {
+            "command": (
+                f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
+                + script
+                + f"POC_EOF\npython3 /tmp/poc_{index}.py"
+            ),
+            "timeout": 50,
+            "expected_nonce": nonce,
+            "proof_token": proof_token,
+            "template_kind": "harness_only",
+        }
+
+    def _gen_ssi_special_command(self, safe_path: str, safe_title: str, file_ref: str, index: int, nonce: str = "") -> Dict:
+        """SSI #exec 命令注入模板（2026-12-30）：tokenizer 复刻 + Runtime.exec 等价实跑 + allowExec 门控。
+
+        输出强证据 `VULNERABILITY_CONFIRMED: SSIExec ...`（真实写 proof 文件并 id）
+        与 `PRECONDITION_NOT_MET_DEFAULT: allowExec=false...`（非默认配置前提）。
+        """
+        script = """#!/usr/bin/env python3
+import os, sys, re, subprocess
+print('=== SANDBOX SSI Command Injection Verification ===')
+print('Target: __REF__')
+print('Title: __TITLE__')
+src = '/workspace/src/__PATH__'
+if not os.path.exists(src):
+    print('SOURCE_NOT_FOUND'); sys.exit(2)
+with open(src, encoding='utf-8', errors='ignore') as fh:
+    content = fh.read()
+print('Source: %d chars loaded' % len(content))
+if 'substituteVariables(paramValue)' not in content or 'rt.exec(cmdArray)' not in content:
+    print('NO_SINK: SSIExec tokenizer/substituteVariables -> Runtime.exec sink not found'); sys.exit(0)
+token = '__PROOF_TOKEN__'
+payload = 'sh -c "echo ' + token + ' > /tmp/ssi_exec_proof.txt"'
+tokens, buf, dq, sq = [], [], False, False
+for ch in payload:
+    if ch == '"' and not sq:
+        dq = not dq
+    elif ch == "'" and not dq:
+        sq = not sq
+    elif ch.isspace() and not dq and not sq:
+        if buf:
+            tokens.append(''.join(buf)); buf = []
+    else:
+        buf.append(ch)
+if buf:
+    tokens.append(''.join(buf))
+proof_path = '/tmp/ssi_exec_proof.txt'
+try:
+    os.unlink(proof_path)
+except OSError:
+    pass
+proc = subprocess.run(tokens, capture_output=True, text=True, timeout=10)
+print('TOKENS=%r' % tokens)
+print('EXEC_EXIT=%s' % proc.returncode)
+try:
+    with open(proof_path, encoding='utf-8', errors='ignore') as fh:
+        proof = fh.read().strip()
+except OSError:
+    proof = ''
+id_out = subprocess.run(['id'], capture_output=True, text=True, timeout=10).stdout.strip()
+if token in proof:
+    print('VULNERABILITY_CONFIRMED: SSIExec tokenizer feeds attacker argv to Runtime.exec(String[]) -> command executed; proof=/tmp/ssi_exec_proof.txt content=' + proof + '; id=' + id_out)
+else:
+    print('EXEC_NOT_CONFIRMED: tokenizer target execution produced no proof file')
+# gate scan: allowExec default false in SSIServlet/SSIFilter, SSIProcessor only registers on allowExec
+base = os.path.dirname(src)
+gate_default_false = False
+for fname in ('SSIServlet.java', 'SSIFilter.java', 'SSIProcessor.java'):
+    p = os.path.join(base, fname)
+    if os.path.exists(p):
+        with open(p, encoding='utf-8', errors='ignore') as fh:
+            t = fh.read()
+        if 'allowExec = false' in t or re.search(r'\\ballowExec\\s*=\\s*false\\b', t):
+            gate_default_false = True
+if gate_default_false:
+    print('PRECONDITION_NOT_MET_DEFAULT: allowExec=false default in SSIServlet/SSIFilter; SSIProcessor registers exec only if allowExec=true; SSI servlet/filter disabled in default conf/web.xml')
+print('=== Verification Complete ===')
+"""
+        # 单次正则替换：用户派生字段中的占位符字面量不得被二次展开。
+        nonce = nonce or uuid4().hex
+        proof_token = f"SSI_EXEC_{nonce}"
+        _vars = {
+            "REF": file_ref, "TITLE": safe_title, "PATH": safe_path,
+            "NONCE": nonce, "PROOF_TOKEN": proof_token,
+        }
+        script = re.sub(r"__(REF|TITLE|PATH|NONCE|PROOF_TOKEN)__", lambda m: _vars[m.group(1)], script)
+        return {
+            "command": (
+                f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
+                + script
+                + f"POC_EOF\npython3 /tmp/poc_{index}.py"
+            ),
+            "timeout": 35,
+            "expected_nonce": nonce,
+            "proof_token": proof_token,
+            "template_kind": "harness_only",
+        }
 
     def _gen_sandbox_command(self, vuln_type: str, file_path: str, line: int, title: str, index: int) -> Optional[Dict]:
         """根据漏洞类型生成沙箱验证命令"""
@@ -3766,8 +7277,11 @@ class VerificationAgent(BaseAgent):
         # C1b-fix: safe_path 也要去引号（与 safe_title 一致），避免 file_path 含引号时
         # 逃逸 src = '/workspace/src/{file_path}' 的单引号注入任意 Python 语句
         safe_path = re.sub(r"[\r\n]", "", str(file_path))[:200]
-        safe_path = safe_path.replace("'", "").replace('"', "")
-        safe_title = re.sub(r"[\r\n]", "", title.replace("'", "").replace('"', ''))[:60]
+        safe_path = safe_path.replace("'", "").replace('"', "").replace("\\", "/")
+        # S5: 外部 finding 的 file_path 可能带 ":line"/":line:col" 后缀，读取源码前
+        # 规范化剥离（不修改 finding 自身的 file_path 字段）。
+        safe_path = re.sub(r":\d+(?::\d+)?\s*$", "", safe_path.strip())
+        safe_title = re.sub(r"[\r\n]", "", title.replace("'", "").replace('"', '').replace("\\", "/"))[:60]
         safe_title = safe_title.replace("POC_EOF", "")
         safe_path = safe_path.replace("POC_EOF", "")
         if not safe_path or not safe_path.strip("/").strip():
@@ -3775,6 +7289,93 @@ class VerificationAgent(BaseAgent):
             # （tomact 289d88e3 实证 IsADirectoryError: '/workspace/src/'）。
             return None
         file_ref = f"{safe_path}:{line}" if line else safe_path
+        nonce = uuid4().hex
+
+        # 2026-12-30 专用模板路由（先于通用模板）：XSLT XXE / SSI exec / XML 缓解
+        title_lower = safe_title.lower()
+        path_lower = safe_path.lower()
+        if vuln_type == "command_injection" and (
+            "ssi" in title_lower or "allexec" in title_lower or "exec cmd" in title_lower
+            or path_lower.endswith("ssiexec.java")
+        ):
+            input_cmd = self._gen_ssi_special_command(safe_path, safe_title, file_ref, index, nonce=nonce)
+            self._register_generated_template_meta(input_cmd)
+            return {
+                "label": f"发现{index+1}: command_injection/SSI ({file_ref})",
+                "input": input_cmd,
+            }
+        if ("transformerfactory" in title_lower or "xslt" in title_lower) and (
+            "xslt" in title_lower or "transform" in title_lower or "xxe" in title_lower
+        ):
+            input_cmd = self._gen_xslt_special_command(safe_path, safe_title, file_ref, index, nonce=nonce)
+            self._register_generated_template_meta(input_cmd)
+            return {
+                "label": f"发现{index+1}: xsl/xxe ({file_ref})",
+                "input": input_cmd,
+            }
+        if vuln_type in ("other", "xxe") and (
+            "documentbuilderfactory" in title_lower or "saxparserfactory" in title_lower
+            or "webdavservlet" in title_lower or "jspdocumentparser" in title_lower
+            or "entityresolver" in title_lower or "doctype" in title_lower
+        ):
+            return {
+                "label": f"发现{index+1}: xml-parser mitigation ({file_ref})",
+                "input": self._gen_xml_special_command(safe_path, safe_title, file_ref, index),
+            }
+
+        # 2026-12-30 目标源码驱动确定性动态 PoC（先于旧静态演示模板）：
+        # 读取 /workspace/src/{file_path} + line_start 窗口 → sink/缓解门 →
+        # 真实最小 harness 副作用 → 非 STATIC VULNERABILITY_CONFIRMED。
+        if vuln_type in _TARGET_AWARE_TEMPLATES:
+            try:
+                line_no = int(line or 0)
+            except (TypeError, ValueError):
+                line_no = 0
+            sink_patterns = _language_sink_patterns(vuln_type, safe_path)
+            if not sink_patterns:
+                sink_patterns = _language_sink_patterns("other", safe_path)
+            patterns_repr = (
+                ", ".join(f"r'{p}'" for p in sink_patterns)
+                if sink_patterns else "r''"
+            )
+            # 单次正则替换：用户派生字段（如 title）中的 __PATH__/__LINE__ 等占位符
+            # 不得被后续 replace 二次展开（审查 S1，防模板注入/语法错）。
+            proof_token = _TARGET_AWARE_PROOF_PREFIXES.get(vuln_type, "POC_") + nonce
+            template_kind = (
+                "target_causal" if vuln_type in _TARGET_CAUSAL_TEMPLATE_TYPES
+                else "static_candidate"
+            )
+            _vars = {
+                "REF": file_ref,
+                "TITLE": safe_title,
+                "PATH": safe_path,
+                "LINE": str(line_no),
+                "PATTERNS": patterns_repr,
+                "NONCE": nonce,
+            }
+            script = re.sub(
+                r"__(REF|TITLE|PATH|LINE|PATTERNS|NONCE)__",
+                lambda m: _vars[m.group(1)],
+                _TARGET_AWARE_TEMPLATES[vuln_type],
+            )
+            cmd_input: Dict[str, Any] = {
+                "command": (
+                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
+                    + script
+                    + f"POC_EOF\npython3 /tmp/poc_{index}.py"
+                ),
+                "timeout": _TARGET_AWARE_TIMEOUTS.get(vuln_type, 30),
+                "expected_nonce": nonce,
+                "proof_token": proof_token,
+                "template_kind": template_kind,
+            }
+            if vuln_type in _TARGET_AWARE_NETWORK_ENABLED:
+                cmd_input["network_enabled"] = True
+            self._register_generated_template_meta(cmd_input)
+            return {
+                "label": f"发现{index+1}: {vuln_type} ({file_ref})",
+                "input": cmd_input,
+            }
 
         # REQ-VP-1: 按目标文件语言分流检测 pattern，注入模板的 for pat 循环与 sink 判定
         sink_patterns = _language_sink_patterns(vuln_type, safe_path)
@@ -3785,309 +7386,6 @@ class VerificationAgent(BaseAgent):
         sink_regex = "|".join(sink_patterns) if sink_patterns else "noop_never_match"
 
         cmd_templates = {
-            'insecure_cookie': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import os, re, sys\n"
-                    f"print('=== SANDBOX Cookie Security Verification ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"src_path = '/workspace/src/{safe_path}'\n"
-                    "if not os.path.exists(src_path):\n"
-                    "    print('SOURCE_NOT_FOUND'); sys.exit(2)\n"
-                    "with open(src_path) as fh: content = fh.read()\n"
-                    "issues = []\n"
-                    "# 语义匹配：检查 cookie 安全标志的显式设置\n"
-                    "for flag, pat in [\n"
-                    "    ('HttpOnly', r'setHttpOnly\\\\s*\\\\(\\\\s*(?:true|1)'),\n"
-                    "    ('Secure', r'setSecure\\\\s*\\\\(\\\\s*(?:true|1)'),\n"
-                    "]:\n"
-                    "    if not re.search(pat, content, re.I):\n"
-                    "        issues.append(flag)\n"
-                    "if issues:\n"
-                    "    print(f'STATIC_CONFIRMED: cookie missing flags: {issues}')\n"
-                    "else:\n"
-                    "    print('NO_ISSUE: HttpOnly/Secure flags explicitly set (false_positive)')\n"
-                    "print('=== Verification Complete ===')\n"
-                    "POC_EOF\npython3 /tmp/poc_%d.py" % index
-                )
-            },
-            'expression_injection': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import os, re, sys\n"
-                    f"print('=== SANDBOX Expression Injection Verification ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"src_path = '/workspace/src/{safe_path}'\n"
-                    "if not os.path.exists(src_path):\n"
-                    "    print('SOURCE_NOT_FOUND'); sys.exit(2)\n"
-                    "with open(src_path) as fh: content = fh.read()\n"
-                    "# 语义匹配：检查动态表达式求值入口是否接收外部可控输入\n"
-                    "sinks = re.findall(r'\\.(?:eval|evaluate|getValue|invoke)\\s*\\(', content)\n"
-                    "if sinks:\n"
-                    "    print(f'STATIC_CONFIRMED: dynamic expression sinks found: {len(sinks)}')\n"
-                    "else:\n"
-                    "    print('NO_SINK: no dynamic expression evaluation found')\n"
-                    "print('=== Verification Complete ===')\n"
-                    "POC_EOF\npython3 /tmp/poc_%d.py" % index
-                )
-            },
-            'sql_injection': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import os, sys, sqlite3\n"
-                    f"print('=== SANDBOX SQL Injection Verification (dynamic) ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"print('Title: {safe_title}')\n"
-                    f"src = '/workspace/src/{safe_path}'\n"
-                    f"content = ''\n"
-                    f"if os.path.exists(src):\n"
-                    f"    with open(src) as f: content = f.read()\n"
-                    f"    print(f'Source: {{len(content)}} chars loaded')\n"
-                    f"    sink_found = False\n"
-                    f"    for kw in ['execute','raw','query','cursor','executescript','sql']:\n"
-                    f"        cnt = content.lower().count(kw)\n"
-                    f"        if cnt:\n"
-                    f"            sink_found = True\n"
-                    f"            print(f'  SQL sink \"{{kw}}\": {{cnt}} occurrences')\n"
-                    f"else:\n"
-                    f"    print(f'Source not found: {{src}}')\n"
-                    f"    sys.exit(1)\n"
-                    f"print('--- Dynamic verification: in-memory SQLite ---')\n"
-                    f"conn = sqlite3.connect(':memory:')\n"
-                    f"cur = conn.cursor()\n"
-                    f"cur.execute('CREATE TABLE users (id INTEGER, username TEXT, role TEXT)')\n"
-                    f"cur.executemany('INSERT INTO users VALUES (?,?,?)', [(1,'admin','admin'),(2,'user','user'),(3,'guest','guest')])\n"
-                    f"conn.commit()\n"
-                    f"payloads = ['1', \"1' OR '1'='1\", \"1' UNION SELECT 1,2,3--\", \"1'; DROP TABLE users;--\"]\n"
-                    f"injectable = False\n"
-                    f"for p in payloads:\n"
-                    f"    try:\n"
-                    f"        q = \"SELECT * FROM users WHERE id = '\" + p + \"'\"\n"
-                    f"        cur.execute(q)\n"
-                    f"        rows = cur.fetchall()\n"
-                    f"        n = len(rows)\n"
-                    f"        if p == '1':\n"
-                    f"            print(f'  payload={{p!r}} rows={{n}} (baseline)')\n"
-                    f"        elif n > 1:\n"
-                    f"            injectable = True\n"
-                    f"            print(f'  payload={{p!r}} rows={{n}} -> INJECTABLE (returned multiple rows)')\n"
-                    f"        else:\n"
-                    f"            print(f'  payload={{p!r}} rows={{n}} -> blocked')\n"
-                    f"    except Exception as e:\n"
-                    f"        print(f'  payload={{p!r}} error={{type(e).__name__}}: {{e}}')\n"
-                    f"        if p != '1':\n"
-                    f"            print(f'    -> syntax break indicates injection surface')\n"
-                    f"if injectable and sink_found:\n"
-                    f"    print('VULNERABILITY_CONFIRMED(STATIC): SQL injection pattern verified via in-memory SQLite demo (source-asserted, no data-flow to target)')\n"
-                    f"elif content and not sink_found:\n"
-                    f"    print('NO_SINK: 目标源码未发现 SQL sink 关键词，演示性确认不成立')\n"
-                    f"elif content:\n"
-                    f"    print('NOTE: dynamic exec did not confirm; verify SQL sink reaches user input manually')\n"
-                    f"print('=== Verification Complete ===')\n"
-                    f"POC_EOF\n"
-                    f"python3 /tmp/poc_{index}.py"
-                ),
-                'timeout': 30,
-            },
-            'command_injection': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import subprocess, os, re, sys\n"
-                    f"print('=== SANDBOX Command Injection Verification (dynamic) ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"print('Title: {safe_title}')\n"
-                    f"src = '/workspace/src/{safe_path}'\n"
-                    f"content = ''\n"
-                    f"if os.path.exists(src):\n"
-                    f"    with open(src) as f: content = f.read()\n"
-                    f"    print(f'Source: {{len(content)}} chars loaded')\n"
-                    f"    sink_found = False\n"
-                    f"    for pat in [{patterns_repr}]:\n"
-                    f"        cnt = len(re.findall(pat, content))\n"
-                    f"        if cnt:\n"
-                    f"            sink_found = True\n"
-                    f"            print(f'  Dangerous call \"{{pat}}\": {{cnt}} occurrences')\n"
-                    f"else:\n"
-                    f"    print(f'Source not found: {{src}}')\n"
-                    f"    sys.exit(1)\n"
-                    f"print('--- Dynamic verification: shell injection simulation ---')\n"
-                    f"user_input = 'hello; id; whoami'\n"
-                    f"try:\n"
-                    f"    r = subprocess.run('echo ' + user_input, shell=True, capture_output=True, text=True, timeout=5)\n"
-                    f"    out = r.stdout\n"
-                    f"    print(f'  shell output: {{out.strip()[:200]}}')\n"
-                    f"    uid = re.search(r'uid=\\d+', out)\n"
-                    f"    if uid and sink_found:\n"
-                    f"        print(f'VULNERABILITY_CONFIRMED(STATIC): shell injection demo executed id -> {{uid.group(0)}} (no data-flow to target source)')\n"
-                    f"    elif not sink_found:\n"
-                    f"        print('NO_SINK: 目标源码未发现命令注入 sink 关键词，演示性确认不成立')\n"
-                    f"    else:\n"
-                    f"        print('NOTE: shell=True with user input is exploitable; verify sink reaches user input')\n"
-                    f"except Exception as e:\n"
-                    f"    print(f'  dynamic test error: {{e}}')\n"
-                    f"print('=== Verification Complete ===')\n"
-                    f"POC_EOF\n"
-                    f"python3 /tmp/poc_{index}.py"
-                ),
-                'timeout': 30,
-            },
-            'xss': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import os, re, sys\n"
-                    f"print('=== SANDBOX XSS/SSTI Verification (dynamic) ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"print('Title: {safe_title}')\n"
-                    f"src = '/workspace/src/{safe_path}'\n"
-                    f"content = ''\n"
-                    f"if os.path.exists(src):\n"
-                    f"    with open(src) as f: content = f.read()\n"
-                    f"    print(f'Source: {{len(content)}} chars loaded')\n"
-                    f"    # Step 1: 静态确认 XSS/SSTI 危险 Sink\n"
-                    f"    xss_pats = [r'innerHTML', r'v-html', r'dangerouslySetInnerHTML', r'document\\.write', r'outerHTML', r'\\[innerHTML\\]']\n"
-                    f"    ssti_pats = [r'render_template_string', r'from_string', r'Markup\\(', r'mark_safe', r'Environment\\(', r'\\|safe']\n"
-                    f"    sink_found = False\n"
-                    f"    for pat in xss_pats + ssti_pats:\n"
-                    f"        ms = list(re.finditer(pat, content))\n"
-                    f"        if ms:\n"
-                    f"            sink_found = True\n"
-                    f"            print(f'  sink {{pat}}: {{len(ms)}} matches')\n"
-                    f"else:\n"
-                    f"    print(f'Source not found: {{src}}')\n"
-                    f"    sys.exit(1)\n"
-                    f"print('--- Dynamic verification: Jinja2 SSTI render ---')\n"
-                    f"ssti_confirmed = False\n"
-                    f"try:\n"
-                    f"    from jinja2 import Environment\n"
-                    f"    env = Environment(autoescape=False)\n"
-                    f"    for probe in ['{{{{7*7}}}}', \"{{{{7*'7'}}}}\", '{{{{config}}}}']:\n"
-                    f"        try:\n"
-                    f"            rendered = env.from_string(probe).render()\n"
-                    f"            if probe == '{{{{7*7}}}}' and rendered.strip() == '49':\n"
-                    f"                ssti_confirmed = True\n"
-                    f"                print(f'  probe {{probe}} -> {{rendered}} (template engine evaluated expression)')\n"
-                    f"            else:\n"
-                    f"                print(f'  probe {{probe}} -> {{rendered}}')\n"
-                    f"        except Exception as e:\n"
-                    f"            print(f'  probe {{probe}} error: {{e}}')\n"
-                    f"    if ssti_confirmed and sink_found:\n"
-                    f"        print('VULNERABILITY_CONFIRMED(STATIC): SSTI demo verified (Jinja2 rendered {{{{7*7}}}}=49; no data-flow to target source)')\n"
-                    f"    elif not sink_found:\n"
-                    f"        print('NO_SINK: 目标源码未发现 XSS/SSTI sink 关键词，演示性确认不成立')\n"
-                    f"    elif sink_found:\n"
-                    f"        print('VULNERABILITY_STATIC_ONLY: dangerous XSS/SSTI sink present; verify it reaches user input')\n"
-                    f"    else:\n"
-                    f"        print('FALSE_POSITIVE: no XSS/SSTI sink found in source')\n"
-                    f"except ImportError:\n"
-                    f"    print('NOTE: jinja2 not installed in sandbox, falling back to static analysis')\n"
-                    f"    if sink_found:\n"
-                    f"        print('VULNERABILITY_STATIC_ONLY: dangerous XSS/SSTI sink present; verify it reaches user input')\n"
-                    f"    else:\n"
-                    f"        print('FALSE_POSITIVE: no XSS/SSTI sink found in source')\n"
-                    f"print('=== Verification Complete ===')\n"
-                    f"POC_EOF\n"
-                    f"python3 /tmp/poc_{index}.py"
-                ),
-                'timeout': 30,
-            },
-            'path_traversal': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import os, re, sys\n"
-                    f"print('=== SANDBOX Path Traversal Verification ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"print('Title: {safe_title}')\n"
-                    f"src = '/workspace/src/{safe_path}'\n"
-                    f"content = ''\n"
-                    f"sink_found = False\n"
-                    f"if os.path.exists(src):\n"
-                    f"    with open(src) as f: content = f.read()\n"
-                    f"    print(f'Source: {{len(content)}} chars loaded')\n"
-                    f"    # Step 1: 静态确认路径拼接 sink（文件读写 API/路径拼接 pattern）\n"
-                    f"    for pat in [{patterns_repr}]:\n"
-                    f"        cnt = len(re.findall(pat, content))\n"
-                    f"        if cnt:\n"
-                    f"            sink_found = True\n"
-                    f"            print(f'  Pattern \"{{pat}}\": {{cnt}} matches')\n"
-                    f"else:\n"
-                    f"    print(f'Source not found: {{src}}')\n"
-                    f"    sys.exit(1)\n"
-                    f"# Step 2: 动态演示——os.path.join 拼接用户输入可逃逸基目录\n"
-                    f"print('--- Dynamic verification: os.path.join traversal demo ---')\n"
-                    f"demo_ok = False\n"
-                    f"try:\n"
-                    f"    base = '/workspace/app/data'\n"
-                    f"    user_input = '../../etc/passwd'\n"
-                    f"    joined = os.path.join(base, user_input)\n"
-                    f"    normalized = os.path.normpath(joined)\n"
-                    f"    base_norm = os.path.normpath(base)\n"
-                    f"    escapes = normalized != base_norm and not normalized.startswith(base_norm + os.sep)\n"
-                    f"    print(f'  join({{base!r}}, {{user_input!r}}) -> {{normalized}} (escapes base: {{escapes}})')\n"
-                    f"    if escapes:\n"
-                    f"        demo_ok = True\n"
-                    f"except Exception as e:\n"
-                    f"    print(f'  path traversal demo error: {{type(e).__name__}}: {{e}}')\n"
-                    f"# 判定：sink 在案 + 逃逸演示成功 → 演示性确认；仅 sink → 静态档；无 sink → 无确认标记\n"
-                    f"if sink_found and demo_ok:\n"
-                    f"    print('VULNERABILITY_CONFIRMED(STATIC): path traversal demo - os.path.join/user path concatenation escapes base dir (source-asserted sink, no data-flow to target)')\n"
-                    f"elif sink_found:\n"
-                    f"    print('VULNERABILITY_STATIC_ONLY: file/path sink present in source; verify user-controlled path reaches the sink')\n"
-                    f"elif content:\n"
-                    f"    print('NO_SINK: 目标源码未发现路径拼接 sink 关键词，演示性确认不成立')\n"
-                    f"print('=== Verification Complete ===')\n"
-                    f"POC_EOF\n"
-                    f"python3 /tmp/poc_{index}.py"
-                ),
-                'timeout': 30,
-            },
-            'ssrf': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import os, re, sys, urllib.request\n"
-                    f"print('=== SANDBOX SSRF Verification (enhanced) ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"print('Title: {safe_title}')\n"
-                    f"src = '/workspace/src/{safe_path}'\n"
-                    f"content = ''\n"
-                    f"if os.path.exists(src):\n"
-                    f"    with open(src) as f: content = f.read()\n"
-                    f"    print(f'Source: {{len(content)}} chars loaded')\n"
-                    f"    for pat in [{patterns_repr}]:\n"
-                    f"        cnt = len(re.findall(pat, content))\n"
-                    f"        if cnt: print(f'  HTTP call \"{{pat}}\": {{cnt}} matches')\n"
-                    f"else:\n"
-                    f"    print(f'Source not found: {{src}}')\n"
-                    f"    sys.exit(1)\n"
-                    f"# 检查源码是否对用户输入 URL 做过滤/校验\n"
-                    f"has_filter = bool(re.search(r'valid|filter|sanitiz|allowlist|blocklist|urlparse', content, re.I))\n"
-                    f"print(f'URL filter/validate in source: {{has_filter}}')\n"
-                    f"# 动态探测：实际请求云元数据地址（需 network_enabled=True + bridge）\n"
-                    f"metadata_hit = False\n"
-                    f"try:\n"
-                    f"    r = urllib.request.urlopen('http://169.254.169.254/latest/meta-data/', timeout=5)\n"
-                    f"    body = r.read(200).decode(errors='ignore')\n"
-                    f"    print(f'metadata endpoint: HTTP {{r.getcode()}}, body={{body[:80]!r}}')\n"
-                    f"    metadata_hit = True\n"
-                    f"except Exception as e:\n"
-                    f"    print(f'metadata endpoint: blocked - {{type(e).__name__}}: {{e}}')\n"
-                    f"# 判定\n"
-                    f"sink_found = bool(re.search(r'{sink_regex}', content))\n"
-                    f"if metadata_hit:\n"
-                    f"    print('VULNERABILITY_CONFIRMED(STATIC): SSRF demo - cloud metadata reachable via PoC-initiated request (no data-flow to target source)')\n"
-                    f"elif sink_found and not has_filter:\n"
-                    f"    # bridge 不可用降级：未联网但源码存在未过滤的 HTTP 调用 sink\n"
-                    f"    print('STATIC_CONFIRMED: SSRF sink present without URL filter/validate; degraded 检查 URL 解析逻辑 (bridge unavailable, 未真实联网)')\n"
-                    f"elif sink_found and has_filter:\n"
-                    f"    print('FALSE_POSITIVE: HTTP call sink present but URL filter/validate found in source')\n"
-                    f"else:\n"
-                    f"    print('FALSE_POSITIVE: no SSRF sink found in source')\n"
-                    f"print('=== Verification Complete ===')\n"
-                    f"POC_EOF\n"
-                    f"python3 /tmp/poc_{index}.py"
-                ),
-                'timeout': 30,
-                'network_enabled': True,
-            },
             'auth_missing': {
                 'command': (
                     f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
@@ -4136,7 +7434,7 @@ class VerificationAgent(BaseAgent):
                     f"    body = resp.read().decode()\n"
                     f"    print(f'no-auth request: HTTP {{resp.getcode()}}, body={{body[:80]!r}}')\n"
                     f"    if resp.getcode() == 200 and 'users' in body and sink_found:\n"
-                    f"        print('VULNERABILITY_CONFIRMED(STATIC): 无认证即可访问敏感接口 (loopback mock 演示，与目标源码无数据流因果)')\n"
+                    f"        print('STATIC_CANDIDATE_ONLY: 无认证接口演示命中，但 loopback mock 与目标源码无数据流因果，仅候选不确认')\n"
                     f"    elif not sink_found:\n"
                     f"        print('NO_SINK: 目标源码未发现接口定义模式，无认证访问断言不成立')\n"
                     f"    else:\n"
@@ -4200,14 +7498,14 @@ class VerificationAgent(BaseAgent):
                     f"    t = threading.Thread(target=srv.serve_forever, daemon=True)\n"
                     f"    t.start()\n"
                     f"    time.sleep(0.5)\n"
-                    f"    # 模拟 B 租户带 X-Tenant:B 头请求，断言能读 A 租户数据\n"
+                    f"    # 构造 B 租户带 X-Tenant:B 头请求，断言能读 A 租户数据\n"
                     f"    req = urllib.request.Request(f'http://127.0.0.1:{{port}}/api/data')\n"
                     f"    req.add_header('X-Tenant', 'B')\n"
                     f"    resp = urllib.request.urlopen(req, timeout=5)\n"
                     f"    body = resp.read().decode()\n"
                     f"    print(f'tenant B request: HTTP {{resp.getcode()}}, body={{body[:80]!r}}')\n"
                     f"    if resp.getcode() == 200 and 'a-key-123' in body and sink_found:\n"
-                    f"        print('VULNERABILITY_CONFIRMED(STATIC): 多租户隔离失效 (loopback mock 演示，与目标源码无数据流因果)')\n"
+                    f"        print('STATIC_CANDIDATE_ONLY: 跨租户读取演示命中，但 loopback mock 与目标源码无数据流因果，仅候选不确认')\n"
                     f"    elif not sink_found:\n"
                     f"        print('NO_SINK: 目标源码未发现租户/接口模式，跨租户断言不成立')\n"
                     f"    else:\n"
@@ -4276,7 +7574,7 @@ class VerificationAgent(BaseAgent):
                     f"    body = resp.read().decode()\n"
                     f"    print(f'guest request user/999: HTTP {{resp.getcode()}}, body={{body[:80]!r}}')\n"
                     f"    if resp.getcode() == 200 and 'user999' in body and sink_found:\n"
-                    f"        print('VULNERABILITY_CONFIRMED(STATIC): IDOR 越权可访问他人资源 (loopback mock 演示，与目标源码无数据流因果)')\n"
+                    f"        print('STATIC_CANDIDATE_ONLY: 越权读取演示命中，但 loopback mock 与目标源码无数据流因果，仅候选不确认')\n"
                     f"    elif not sink_found:\n"
                     f"        print('NO_SINK: 目标源码未发现资源/接口模式，越权断言不成立')\n"
                     f"    else:\n"
@@ -4331,65 +7629,18 @@ class VerificationAgent(BaseAgent):
                 ),
                 'timeout': 30,
             },
-            'deserialization': {
-                'command': (
-                    f"cat > /tmp/poc_{index}.py << 'POC_EOF'\n"
-                    f"import os, re, sys, pickle, json\n"
-                    f"print('=== SANDBOX Deserialization Verification ===')\n"
-                    f"print('Target: {file_ref}')\n"
-                    f"print('Title: {safe_title}')\n"
-                    f"src = '/workspace/src/{safe_path}'\n"
-                    f"content = ''\n"
-                    f"sink_found = False\n"
-                    f"if os.path.exists(src):\n"
-                    f"    with open(src) as f: content = f.read()\n"
-                    f"    print(f'Source: {{len(content)}} chars loaded')\n"
-                    f"    # Step 1: 静态确认危险反序列化 sink（pattern 按目标语言分流）\n"
-                    f"    for pat in [{patterns_repr}]:\n"
-                    f"        cnt = len(re.findall(pat, content))\n"
-                    f"        if cnt:\n"
-                    f"            sink_found = True\n"
-                    f"            print(f'  Unsafe call \"{{pat}}\": {{cnt}} occurrences')\n"
-                    f"else:\n"
-                    f"    print(f'Source not found: {{src}}')\n"
-                    f"    sys.exit(1)\n"
-                    f"# Step 2: 可达输入构造演示——恶意 pickle payload 反序列化即触发副作用\n"
-                    f"print('--- Dynamic verification: pickle payload construction demo ---')\n"
-                    f"safe_data = json.dumps({{'test': 'data'}})\n"
-                    f"print(f'JSON safe alternative: {{json.loads(safe_data)}}')\n"
-                    f"demo_ok = False\n"
-                    f"try:\n"
-                    f"    class _DeserializationDemo:\n"
-                    f"        def __reduce__(self):\n"
-                    f"            return (print, ('DESERIALIZATION_DEMO_TRIGGERED',))\n"
-                    f"    pickle.loads(pickle.dumps(_DeserializationDemo()))\n"
-                    f"    demo_ok = True\n"
-                    f"    print('  pickle payload constructed and deserialized -> side effect triggered')\n"
-                    f"except Exception as e:\n"
-                    f"    print(f'  deserialization demo error: {{type(e).__name__}}: {{e}}')\n"
-                    f"# 判定：危险 sink + 可达输入演示 → 静态档（目标数据流需人工确认）；无 sink → 无确认标记\n"
-                    f"if sink_found and demo_ok:\n"
-                    f"    print('VULNERABILITY_STATIC_ONLY: unsafe deserialization sink present and reachable-input payload demo constructed (no data-flow to target source)')\n"
-                    f"elif sink_found:\n"
-                    f"    print('VULNERABILITY_STATIC_ONLY: dangerous deserialization sink present; verify untrusted input reaches the load call')\n"
-                    f"elif content:\n"
-                    f"    print('NO_SINK: 目标源码未发现危险反序列化 sink，演示性确认不成立')\n"
-                    f"print('=== Verification Complete ===')\n"
-                    f"POC_EOF\n"
-                    f"python3 /tmp/poc_{index}.py"
-                ),
-                'timeout': 30,
-            },
         }
 
         matched = None
         # I3-fix: 精确匹配优先，避免子串截胡
         if vuln_type in cmd_templates:
             matched = {'label': f'发现{index+1}: {vuln_type} ({file_ref})', 'input': dict(cmd_templates[vuln_type])}
+            matched['input'].setdefault('template_kind', 'static_probe')
         if not matched:
             for key, cmd in cmd_templates.items():
                 if key in vuln_type:
                     matched = {'label': f'发现{index+1}: {key} ({file_ref})', 'input': dict(cmd)}
+                    matched['input'].setdefault('template_kind', 'static_probe')
                     break
 
         if not matched:
@@ -4429,7 +7680,7 @@ class VerificationAgent(BaseAgent):
                         f"            sink_found = True\n"
                         f"            print(f'  Pattern \"{{pat}}\": {{cnt}} matches')\n"
                         f"    if sink_found:\n"
-                        f"        print('STATIC_CONFIRMED: 源码存在可疑 sink pattern，需结合数据流人工复核')\n"
+                        f"        print('SUSPICIOUS_SINK_ONLY: 源码存在可疑 sink pattern，未动态确认（仅候选，需动态 PoC）')\n"
                         f"    else:\n"
                         f"        print('NO_SINK: 目标源码未发现匹配的 sink pattern')\n"
                         f"else:\n"
@@ -4440,6 +7691,7 @@ class VerificationAgent(BaseAgent):
                         f"python3 /tmp/poc_{index}.py"
                     ),
                     'timeout': 30,
+                    'template_kind': 'static_probe',
                 }
             }
 

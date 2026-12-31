@@ -407,6 +407,9 @@ class ReconAgent(BaseAgent):
         """
         import time
         start_time = time.time()
+        # vfix3.1：跨调度复位空响应/退化计数，防止上一批残留早退
+        self._empty_retry_count = 0
+        self._degenerate_retry_count = 0
         
         project_info = input_data.get("project_info", {})
         config = input_data.get("config", {})
@@ -505,27 +508,47 @@ class ReconAgent(BaseAgent):
                 # 不判空——与 analysis/orchestrator 对齐；tool_calls 走泛化 step 处理。
                 tool_calls_this_round = getattr(self, "_last_tool_calls", None)
                 if (not llm_output or not llm_output.strip()) and not tool_calls_this_round:
-                    empty_retry_count = getattr(self, '_empty_retry_count', 0) + 1
-                    self._empty_retry_count = empty_retry_count
-                    
-                    # 🔥 记录更详细的诊断信息
-                    logger.warning(
-                        f"[{self.name}] Empty LLM response in iteration {self._iteration} "
-                        f"(retry {empty_retry_count}/3, tokens_this_round={tokens_this_round})"
-                    )
-                    
-                    if empty_retry_count >= 3:
-                        logger.error(f"[{self.name}] Too many empty responses, generating fallback result")
-                        error_message = "连续收到空响应，使用回退结果"
-                        await self.emit_event("warning", error_message)
-                        # 🔥 不是直接 break，而是尝试生成一个回退结果
-                        break
+                    _empty_kind = getattr(self, "_last_empty_kind", None)
+                    if _empty_kind == "degenerate":
+                        degenerate_retry_count = getattr(
+                            self, "_degenerate_retry_count", 0
+                        ) + 1
+                        self._degenerate_retry_count = degenerate_retry_count
+                        logger.warning(
+                            f"[{self.name}] Degenerate output discarded in iteration "
+                            f"{self._iteration} (degenerate retry "
+                            f"{degenerate_retry_count}/{self.DEGENERATE_RETRY_LIMIT}, "
+                            f"tokens_this_round={tokens_this_round})"
+                        )
+                        if degenerate_retry_count >= self.DEGENERATE_RETRY_LIMIT:
+                            logger.error(
+                                f"[{self.name}] Too many degenerate discards, generating fallback result"
+                            )
+                            error_message = "连续输出被重复检测丢弃（F2），使用回退结果"
+                            await self.emit_event("warning", error_message)
+                            break
+                    else:
+                        empty_retry_count = getattr(self, '_empty_retry_count', 0) + 1
+                        self._empty_retry_count = empty_retry_count
+                        logger.warning(
+                            f"[{self.name}] Empty LLM response in iteration {self._iteration} "
+                            f"(retry {empty_retry_count}/3, tokens_this_round={tokens_this_round})"
+                        )
+                        if empty_retry_count >= 3:
+                            logger.error(f"[{self.name}] Too many empty responses, generating fallback result")
+                            error_message = "连续收到空响应，使用回退结果"
+                            await self.emit_event("warning", error_message)
+                            break
                     
                     # 🔥 更有针对性的重试提示
                     # Task 20：按空响应形态注入 nudge 前缀（recon 不传 tools，
                     # 文本协议不提 submit_findings）；other 形态维持下方泛化提示
                     nudge = self._empty_response_nudge()
-                    retry_prompt = f"""收到空响应。请根据以下格式输出你的思考和行动：
+                    retry_header = (
+                        "上一轮输出被重复检测丢弃。请按下列格式只输出一个 Action："
+                        if _empty_kind == "degenerate" else "收到空响应。"
+                    )
+                    retry_prompt = f"""{retry_header}请根据以下格式输出你的思考和行动：
 
 Thought: [你对当前情况的分析]
 Action: [工具名称，如 list_files, read_file, search_code]
@@ -546,8 +569,9 @@ Final Answer: [JSON格式的结果]"""
                     })
                     continue
                 
-                # 重置空响应计数器
+                # 重置空响应/退化丢弃计数器
                 self._empty_retry_count = 0
+                self._degenerate_retry_count = 0
 
                 # 解析 LLM 响应
                 # X1：tool_calls 泛化优先（sglang tool-call-parser 会把模型输出转成

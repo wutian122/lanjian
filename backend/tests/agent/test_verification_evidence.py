@@ -36,7 +36,14 @@ def test_confirmed_from_evidence_even_when_llm_omitted_verdict():
         {
             "success": True,
             "exit_code": 0,
-            "evidence_summary": "VULNERABILITY_CONFIRMED: SSRF via URI.create()",
+            "expected_nonce": "b1658b4a9a2194ef61d41a5710329948",
+            "proof_token": "SQL_POC_b1658b4a9a2194ef61d41a5710329948",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
+            "evidence_summary": (
+                "VULNERABILITY_CONFIRMED: SSRF via URI.create(); "
+                "proof_token=SQL_POC_b1658b4a9a2194ef61d41a5710329948"
+            ),
             "target_ref": "console/AppController.java:113",
         }
     ]
@@ -135,7 +142,14 @@ def test_evidence_bound_for_all_findings_including_llm_omitted():
             "exit_code": 0,
             "command": "cat > /tmp/poc_0.py << 'POC_EOF' ... Target: console/AppController.java:113",
             "target_ref": "console/AppController.java:113",
-            "evidence_summary": "VULNERABILITY_CONFIRMED: SSRF",
+            "expected_nonce": "61f76ef43f70fdf734684a94d1f23f38",
+            "proof_token": "SQL_POC_61f76ef43f70fdf734684a94d1f23f38",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
+            "evidence_summary": (
+                "VULNERABILITY_CONFIRMED: SSRF; "
+                "proof_token=SQL_POC_61f76ef43f70fdf734684a94d1f23f38"
+            ),
             "finding_id": "f1",
         },
         {
@@ -144,7 +158,14 @@ def test_evidence_bound_for_all_findings_including_llm_omitted():
             "exit_code": 0,
             "command": "cat > /tmp/poc_1.py << 'POC_EOF' ... Target: app/Other.java:10",
             "target_ref": "app/Other.java:10",
-            "evidence_summary": "VULNERABILITY_CONFIRMED: XSS",
+            "expected_nonce": "d2cde9851330cf750fe4d8d156e67b7e",
+            "proof_token": "SQL_POC_d2cde9851330cf750fe4d8d156e67b7e",
+            "template_kind": "target_causal",
+            "nonce_provenance": "server_registered",
+            "evidence_summary": (
+                "VULNERABILITY_CONFIRMED: XSS; "
+                "proof_token=SQL_POC_d2cde9851330cf750fe4d8d156e67b7e"
+            ),
             "finding_id": "f2",
         },
     ]
@@ -349,7 +370,14 @@ def test_empty_final_answer_backfills_attempts():
     att_confirmed = {
         "success": True,
         "exit_code": 0,
-        "evidence_summary": "VULNERABILITY_CONFIRMED: sqli dynamically verified",
+        "evidence_summary": (
+            "VULNERABILITY_CONFIRMED: sqli dynamically verified; "
+            "proof_token=SQL_POC_c2b42886bb403f8b2c3f03bc3a5bf2fb"
+        ),
+        "expected_nonce": "c2b42886bb403f8b2c3f03bc3a5bf2fb",
+        "proof_token": "SQL_POC_c2b42886bb403f8b2c3f03bc3a5bf2fb",
+        "template_kind": "target_causal",
+        "nonce_provenance": "server_registered",
         "target_ref": "console/AppController.java:113",
         "command": "python3 /tmp/poc_0.py",
         "finding_id": "f-b3-1",
@@ -403,7 +431,7 @@ def test_template_demo_confirmation_downgrades_to_static():
     agent._attach_runtime_sandbox_attempts(finding)
     normalized = agent._normalize_verification_outcome(finding)
     assert normalized["verification_status"] == "static_confirmed", "演示性证据最高只能 static_confirmed"
-    assert normalized["is_verified"] is True
+    assert normalized["is_verified"] is False
 
 
 def test_source_missing_attempt_not_success():
@@ -419,7 +447,8 @@ def test_source_missing_attempt_not_success():
 
 
 def test_template_source_missing_exits_without_confirmation():
-    """模板命令文本：源码缺失分支必须 exit(1) 不进演示段；演示确认标记必须是 (STATIC) 变体。"""
+    """模板命令文本：源码缺失分支必须 exit(1) 不进演示段；
+    vfix4 目标感知模板仅真实副作用输出非 STATIC 动态确认，无数据流演示输出候选标记。"""
     import re as _re
 
     agent = _make_agent()
@@ -431,12 +460,25 @@ def test_template_source_missing_exits_without_confirmation():
         assert _re.search(r"Source not found[^\n]*'\)\s*\n\s*sys\.exit\(1\)", script), (
             f"{vuln_type} 模板源码缺失分支必须 sys.exit(1)，不得继续演示"
         )
-    # 演示确认标记全部使用 (STATIC) 变体（裸标记不再由模板输出）
-    for vuln_type in ("sql_injection", "command_injection", "xss", "ssrf",
-                      "auth_missing", "tenant_isolation", "idor"):
+    # vfix4：目标感知模板仅在真实副作用发生时输出非 STATIC 动态确认标记；
+    # ssrf 不再发 HTTP 请求、与 insecure_cookie 一样只候选（且不得含确认字面量）。
+    for vuln_type in ("sql_injection", "command_injection", "xss",
+                      "path_traversal", "expression_injection", "deserialization"):
         script = agent._gen_sandbox_command(vuln_type, "app.py", 10, "t", 0)["input"]["command"]
-        assert "VULNERABILITY_CONFIRMED(STATIC)" in script, f"{vuln_type} 演示确认须为 STATIC 变体"
-        assert "VULNERABILITY_CONFIRMED:" not in script, f"{vuln_type} 模板不得输出裸确认标记"
+        assert (
+            "print('VULNERABILITY_CONFIRMED:" in script
+            or "print(f'VULNERABILITY_CONFIRMED:" in script
+        ), f"{vuln_type} 须保留真实动态确认输出分支"
+        assert "VULNERABILITY_CONFIRMED(STATIC)" not in script, f"{vuln_type} 不得使用 STATIC 演示确认"
+    for vuln_type in ("ssrf", "insecure_cookie"):
+        script = agent._gen_sandbox_command(vuln_type, "app.py", 10, "t", 0)["input"]["command"]
+        assert "STATIC_CANDIDATE_ONLY" in script, f"{vuln_type} 仅候选"
+        assert "VULNERABILITY_CONFIRMED:" not in script, f"{vuln_type} 不得含确认标记字面量"
+    # 无目标数据流因果的 loopback mock 仅输出候选标记
+    for vuln_type in ("auth_missing", "tenant_isolation", "idor"):
+        script = agent._gen_sandbox_command(vuln_type, "app.py", 10, "t", 0)["input"]["command"]
+        assert "STATIC_CANDIDATE_ONLY" in script, f"{vuln_type} 须标静态候选"
+        assert "VULNERABILITY_CONFIRMED" not in script, f"{vuln_type} 不得输出确认标记"
 
 
 # ============ V6 B5（REQ-VE-5）: 会话上下文有界 ============
@@ -491,17 +533,35 @@ def test_final_answer_parseable_after_long_session():
 # ============ 验证完整性 w1（REQ-VE-1）：模板正则可编译 ============
 
 def test_template_regex_patterns_compile():
-    """3 模板生成的 PoC 中所有 re pattern 必须可编译（修复未闭合分组转义 bug）。"""
+    """8 类目标感知模板生成的 PoC 中，所有 re.compile pattern 必须可编译。
+
+    用 AST 取相邻字面量折叠后的真实 pattern（vfix4 共享 helper 用相邻
+    raw 字符串拼接长正则，不能按单引号逐段切分）。
+    """
+    import ast as _ast
     import re as _re
+
     agent = _make_agent()
-    for vuln_type in ("ssrf", "path_traversal", "deserialization"):
-        script = agent._gen_sandbox_command(vuln_type, "app.py", 10, "t", 0)["input"]["command"]
-        for m in _re.finditer(r"r'([^']*)'", script):
-            pat = m.group(1)
-            try:
-                _re.compile(pat)
-            except _re.error as e:
-                raise AssertionError(f"{vuln_type} 模板正则 {pat!r} 编译失败: {e}")
+    for vuln_type in ("sql_injection", "command_injection", "xss", "path_traversal",
+                      "ssrf", "expression_injection", "deserialization", "insecure_cookie"):
+        cmd = agent._gen_sandbox_command(vuln_type, "app.py", 10, "t", 0)
+        script = cmd["input"]["command"]
+        body = script.split("POC_EOF'\n", 1)[1].rsplit("\nPOC_EOF", 1)[0]
+        tree = _ast.parse(body, f"<poc-{vuln_type}>")
+        for node in _ast.walk(tree):
+            if (isinstance(node, _ast.Call)
+                    and isinstance(node.func, _ast.Attribute)
+                    and node.func.attr == "compile"
+                    and isinstance(node.func.value, _ast.Name)
+                    and node.func.value.id == "re"
+                    and node.args
+                    and isinstance(node.args[0], _ast.Constant)
+                    and isinstance(node.args[0].value, str)):
+                pat = node.args[0].value
+                try:
+                    _re.compile(pat)
+                except _re.error as e:
+                    raise AssertionError(f"{vuln_type} 模板正则 {pat!r} 编译失败: {e}")
 
 
 # ============ 验证完整性 w1（REQ-VE-2）：poc_error 分档 ============
@@ -549,12 +609,24 @@ def test_poc_crash_not_promoted_by_soft_evidence():
 # ============ 验证完整性 w1（REQ-VP-1）：演示确认挂源码 sink 断言 ============
 
 def test_template_sink_assertion_gating():
-    """6 类模板演示确认必须挂 sink 断言：sink=0 输出 NO_SINK 不确认。"""
+    """vfix4 目标感知模板确认必须挂 sink 断言：无 sink 输出 NO_SINK 不确认。"""
     agent = _make_agent()
-    for vt in ("sql_injection", "command_injection", "xss"):
+    for vt in ("sql_injection", "command_injection", "xss", "path_traversal",
+               "expression_injection", "deserialization"):
         s = agent._gen_sandbox_command(vt, "app.py", 10, "t", 0)["input"]["command"]
         assert "NO_SINK" in s, f"{vt} 须有 NO_SINK 分支"
-        assert "sink_found" in s, f"{vt} 演示确认必须引用 sink_found"
+        assert "sink_hit" in s, f"{vt} 确认必须引用目标源码 sink_hit"
+        assert (
+            "print('VULNERABILITY_CONFIRMED:" in s
+            or "print(f'VULNERABILITY_CONFIRMED:" in s
+        ), f"{vt} 须保留真实动态确认输出分支"
+    # 无法因果执行目标源码的类型只允许候选/缓解，不得输出动态确认
+    for vt in ("ssrf", "insecure_cookie"):
+        s = agent._gen_sandbox_command(vt, "app.py", 10, "t", 0)["input"]["command"]
+        assert "STATIC_CANDIDATE_ONLY" in s, f"{vt} 须标候选"
+        assert "print('VULNERABILITY_CONFIRMED:" not in s, f"{vt} 不得输出动态确认"
+        assert "print(f'VULNERABILITY_CONFIRMED:" not in s, f"{vt} 不得输出动态确认"
+        assert "VULNERABILITY_CONFIRMED:" not in s, f"{vt} 注释/文案亦不得含确认标记字面量"
     for vt in ("auth_missing", "tenant_isolation", "idor"):
         s = agent._gen_sandbox_command(vt, "app.py", 10, "t", 0)["input"]["command"]
         assert "Source not found" in s and "sys.exit(1)" in s, f"{vt} 须读源码断言（源码缺失 exit 1）"
@@ -692,3 +764,11 @@ def test_verification_prompt_guides_lightweight_poc():
     from app.services.agent.agents.verification import VERIFICATION_SYSTEM_PROMPT
     assert "轻量 PoC" in VERIFICATION_SYSTEM_PROMPT
     assert "禁止启动完整服务" in VERIFICATION_SYSTEM_PROMPT
+
+
+# P0 信任边界：测试服务端登记的合成 nonce（仅服务端模板/历史加载路径登记）
+from app.services.agent.agents.verification import _register_server_template_nonce as _reg_server_nonce
+_reg_server_nonce("b1658b4a9a2194ef61d41a5710329948", "SQL_POC_b1658b4a9a2194ef61d41a5710329948", "target_causal")
+_reg_server_nonce("61f76ef43f70fdf734684a94d1f23f38", "SQL_POC_61f76ef43f70fdf734684a94d1f23f38", "target_causal")
+_reg_server_nonce("d2cde9851330cf750fe4d8d156e67b7e", "SQL_POC_d2cde9851330cf750fe4d8d156e67b7e", "target_causal")
+_reg_server_nonce("c2b42886bb403f8b2c3f03bc3a5bf2fb", "SQL_POC_c2b42886bb403f8b2c3f03bc3a5bf2fb", "target_causal")

@@ -30,7 +30,7 @@ class AgentTaskStatus:
     VERIFYING = "verifying"       # 验证阶段
     REPORTING = "reporting"       # 报告生成
     COMPLETED = "completed"       # 已完成
-    COMPLETED_WITH_GAPS = "completed_with_gaps"  # 已完成但覆盖率不足（安全阀放行）
+    COMPLETED_WITH_GAPS = "completed_with_gaps"  # 已完成但存在真实缺口（验证证据/超时/预算/产出下限/LLM失败等，安全阀放行）
     FAILED = "failed"             # 失败
     CANCELLED = "cancelled"       # 已取消
     PAUSED = "paused"             # 已暂停
@@ -107,10 +107,11 @@ class AgentTask(Base):
     
     # 发现统计
     findings_count = Column(Integer, default=0)  # 发现总数
-    # P10-T4：verified_count 合计 = confirmed（动态）+ static_confirmed（静态），
-    # 均 is_verified=True；静态子项数见 static_confirmed_count
-    verified_count = Column(Integer, default=0)  # 已确认数（含动态复现与代码推理）
-    static_confirmed_count = Column(Integer, default=0)  # 其中代码推理确认数（未动态复现）
+    # 2026-12-30 自动验证口径：verified_count 只统计「动态确认且默认配置可达」的
+    # confirmed；条件型 confirmed（conditional_confirmed）单列计数不混入；
+    # static_confirmed 降档为静态候选（is_verified=False，不计 verified_count）。
+    verified_count = Column(Integer, default=0)  # 默认配置下动态确认数
+    static_confirmed_count = Column(Integer, default=0)  # 静态候选数（未动态复现/未确认）
     false_positive_count = Column(Integer, default=0)  # 误报数
     
     # 严重程度统计
@@ -359,32 +360,38 @@ class FindingStatus:
 
 class VerificationStatus:
     """Strict AI verification outcome."""
-    CONFIRMED = "confirmed"
-    STATIC_CONFIRMED = "static_confirmed"  # 代码推理确认（未动态复现）
+    CONFIRMED = "confirmed"  # 动态铁证 + 默认配置可达
+    CONDITIONAL_CONFIRMED = "conditional_confirmed"  # 动态成立但仅非默认前提可达
+    STATIC_CONFIRMED = "static_confirmed"  # 静态候选（无动态铁证；不再计为已验证）
     FALSE_POSITIVE = "false_positive"
     NOT_REPRODUCIBLE = "not_reproducible"
     NEEDS_CONTEXT = "needs_context"
-    ALL = {CONFIRMED, STATIC_CONFIRMED, FALSE_POSITIVE, NOT_REPRODUCIBLE, NEEDS_CONTEXT}
+    ALL = {
+        CONFIRMED,
+        CONDITIONAL_CONFIRMED,
+        STATIC_CONFIRMED,
+        FALSE_POSITIVE,
+        NOT_REPRODUCIBLE,
+        NEEDS_CONTEXT,
+    }
 
 
-# P10-T4（2026-10-09）口径统一：verified_count 合计的状态集合——
-# 动态确认(confirmed) + 代码推理确认(static_confirmed)，二者不相交。
-# 旧口径仅 confirmed，static_confirmed 被排除，导致 UI 与报告口径裂缝
-# （B·tomcat 84d97d33：UI「已验证 1」、报告 sum(is_verified)=3）。
-# P9-8 证据前置已防洗白：static_confirmed 升级须有真实非 infra 的沙箱
-# attempt + dataflow + code_snippet + confidence≥0.75，采信口径与
-# confirmed 同安全级。
-VERIFIED_COUNT_STATUSES: tuple[str, str] = (
+# 2026-12-30（自动验证 ≥95% 口径）：
+# - confirmed = 动态铁证 + 默认配置可达 → verified_count 唯一计入状态；
+# - conditional_confirmed = 动态成立但需非默认配置（allowExec=true / listings+xslt）
+#   → 单列计数（AgentTaskResponse.conditional_confirmed_count），不混入 verified_count；
+# - static_confirmed = 静态候选（is_verified=False），只供候选列表，不再显示已验证/计入。
+VERIFIED_COUNT_STATUSES: tuple[str, ...] = (
     VerificationStatus.CONFIRMED,
-    VerificationStatus.STATIC_CONFIRMED,
 )
 
 
 def finding_counts_as_verified(finding) -> bool:
-    """P10-T4 口径谓词：finding 是否计入 verified_count 合计。
+    """finding 是否计入 verified_count（仅默认配置可达的动态 confirmed）。
 
-    计入条件：verification_status in VERIFIED_COUNT_STATUSES
-    且 is_verified=True（is_verified 为硬前提，防静态项脏数据计入）。
+    计入条件：verification_status==confirmed 且 is_verified=True。
+    conditional_confirmed / static_confirmed / not_reproducible / needs_context /
+    false_positive 均不计入（以状态为真相，防历史脏数据污染）。
     """
     if isinstance(finding, dict):
         is_verified = finding.get("is_verified")
@@ -482,6 +489,31 @@ class AgentFinding(Base):
     def __repr__(self):
         return f"<AgentFinding {self.vulnerability_type} - {self.severity} - {self.file_path}>"
     
+    # 证据分级/验证口径只读属性（不改 DB schema：evidence_level 存
+    # verification_result JSON，由 verification 引擎落库；无则 None）。
+    @property
+    def evidence_level(self) -> Optional[str]:
+        """证据分级（字符串）：读取 verification_result["evidence_level"]。"""
+        vr = self.verification_result
+        if isinstance(vr, dict):
+            level = vr.get("evidence_level")
+            if level is not None and str(level).strip():
+                return str(level)
+        return None
+
+    @property
+    def poc_generated(self) -> bool:
+        """是否生成 PoC 代码（poc_code 非空）——有 PoC 不等于动态已验证。"""
+        return bool(str(self.poc_code or "").strip())
+
+    @property
+    def dynamic_verified(self) -> bool:
+        """动态已验证：verification_status ∈ {confirmed, conditional_confirmed}。"""
+        return str(self.verification_status or "") in (
+            VerificationStatus.CONFIRMED,
+            VerificationStatus.CONDITIONAL_CONFIRMED,
+        )
+
     def generate_fingerprint(self) -> str:
         """生成去重指纹"""
         import hashlib
@@ -519,6 +551,9 @@ class AgentFinding(Base):
             "verification_status": self.verification_status,
             "verification_method": self.verification_method,
             "verification_result": self.verification_result,
+            "evidence_level": self.evidence_level,
+            "poc_generated": self.poc_generated,
+            "dynamic_verified": self.dynamic_verified,
             "sandbox_attempts": self.sandbox_attempts,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }

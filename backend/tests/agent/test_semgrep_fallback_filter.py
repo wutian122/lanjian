@@ -245,7 +245,7 @@ async def test_command_injection_check_id_routes_to_command_template():
     cmd = matched["input"]["command"]
     assert "command_injection" in matched["label"]
     assert "subprocess" in cmd or "os.system" in cmd or "os.popen" in cmd
-    assert "sqlite3" not in cmd, "命令注入不得走 SQL 模板"
+    assert "sqlite3.connect" not in cmd, "命令注入不得走 SQL 模板（共享 helper 仅屏蔽 sqlite3 模块名）"
 
 
 @pytest.mark.asyncio
