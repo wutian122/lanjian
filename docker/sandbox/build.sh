@@ -4,8 +4,8 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IMAGE_NAME="lanjian/sandbox"
-IMAGE_TAG="latest"
+IMAGE_NAME="wutian449/lanjian-sandbox"
+IMAGE_TAG="v6.9.2"
 
 echo "Building sandbox image: ${IMAGE_NAME}:${IMAGE_TAG}"
 
