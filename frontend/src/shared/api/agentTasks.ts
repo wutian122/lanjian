@@ -33,10 +33,13 @@ export interface AgentTask {
   total_chunks: number;
   findings_count: number;
   verified_count: number;
+  conditional_confirmed_count?: number;
+  static_confirmed_count?: number;
   false_positive_count: number;
-  // Q1: 验证状态分布（confirmed/not_reproducible/needs_context/false_positive）
+  // 验证状态分布（2026-12-30：conditional_confirmed 单列；static 候选）
   verification_status_breakdown?: {
     confirmed: number;
+    conditional_confirmed?: number;
     static_confirmed: number;
     not_reproducible: number;
     needs_context: number;
@@ -102,6 +105,17 @@ export interface VerificationResult {
    * LLM 亦可自由标注。中文释义见 skipReasonLabel。
    */
   sandbox_skip_reason?: string;
+  /** 2026-12-30：确定性前提/缓解门（源码实证默认配置可达性与硬缓解） */
+  precondition_gate?: {
+    version?: string;
+    source_checked?: boolean;
+    default_config_reachable?: boolean | null;
+    attacker_control?: boolean | null;
+    mitigations?: Array<{ kind?: string; evidence?: string }>;
+    required_preconditions?: string[];
+    reasons?: string[];
+    verdict?: string;
+  };
   sandbox_attempts_summary?: Array<{
     success?: boolean;
     exit_code?: number;
@@ -187,9 +201,12 @@ export interface AgentTaskSummary {
     total_chunks: number;
     findings_count: number;
     verified_count: number;
+    conditional_confirmed_count?: number;
     false_positive_count: number;
     verification_status_breakdown?: {
       confirmed: number;
+      conditional_confirmed?: number;
+      static_confirmed?: number;
       not_reproducible: number;
       needs_context: number;
       false_positive: number;

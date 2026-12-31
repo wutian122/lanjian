@@ -27,14 +27,16 @@ interface FindingDetailPanelProps {
 export function FindingDetailPanel({ finding, onClose }: FindingDetailPanelProps) {
   const verdictLabel = (() => {
     const vs = finding.verification_status;
-    if (vs === "confirmed") return { text: "已验证", color: "text-green-600" };
-    if (vs === "static_confirmed") return { text: "静态确认", color: "text-blue-600" };
+    if (vs === "confirmed") return { text: "已验证（默认配置可达）", color: "text-green-600" };
+    if (vs === "conditional_confirmed") return { text: "条件确认（需非默认前提）", color: "text-orange-600" };
+    if (vs === "static_confirmed") return { text: "静态候选（未动态确认）", color: "text-blue-600" };
     if (vs === "not_reproducible") return { text: "不可复现", color: "text-amber-600" };
     if (vs === "false_positive") return { text: "误报", color: "text-gray-500" };
     return { text: "待确认", color: "text-yellow-600" };
   })();
 
   const verResult = finding.verification_result;
+  const preconditionGate = verResult?.precondition_gate;
 
   // Task 17：finding 级沙箱环境故障提示。后端 compute_verification_status 的 infra
   // 分支（全部 attempt 为 infra_error：Docker 缺席/镜像缺失/连接失败）落库形态为
@@ -80,6 +82,53 @@ export function FindingDetailPanel({ finding, onClose }: FindingDetailPanelProps
             )}
           </div>
         </div>
+
+        {/* 2026-12-30：源码前提/缓解门结果（默认配置可达性 + 硬缓解证据） */}
+        {preconditionGate && (
+          <div>
+            <div className="text-xs text-gray-500 dark:text-gray-400 mb-1">前提 / 缓解核查</div>
+            <div className="text-sm bg-gray-50 dark:bg-gray-800 rounded p-3 space-y-2">
+              <div>
+                判定：
+                <span className="font-semibold">
+                  {preconditionGate.verdict === "mitigated"
+                    ? "存在源码硬缓解/非漏洞"
+                    : preconditionGate.verdict === "conditional"
+                      ? "仅非默认配置可达"
+                      : preconditionGate.verdict === "default_reachable"
+                        ? "默认配置可达"
+                        : "未知"}
+                </span>
+                {preconditionGate.default_config_reachable === false && (
+                  <span className="ml-2 text-xs text-orange-600">默认配置不可达</span>
+                )}
+              </div>
+              {!!preconditionGate.required_preconditions?.length && (
+                <div>
+                  <div className="text-xs text-gray-500">触发前提</div>
+                  <ul className="list-disc pl-4 text-xs">
+                    {preconditionGate.required_preconditions.map((item, i) => (
+                      <li key={i}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {!!preconditionGate.mitigations?.length && (
+                <div>
+                  <div className="text-xs text-gray-500">源码缓解</div>
+                  <ul className="list-disc pl-4 text-xs">
+                    {preconditionGate.mitigations.map((m, i) => (
+                      <li key={i}>
+                        <span className="font-mono">{m.kind}</span>
+                        {m.evidence ? `：${m.evidence}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* 沙箱跳过原因（未沙箱验证的豁免/放行说明，Task 8 M2 承接） */}
         {verResult?.sandbox_skip_reason && (

@@ -189,7 +189,7 @@ export const TASK_STATUS_CONFIG: Record<string, {
   completed_with_gaps: {
     bg: "bg-amber-600",
     icon: React.createElement(AlertTriangle, { className: "w-3 h-3" }),
-    text: "已完成(覆盖率不足)"
+    text: "已完成(有缺口)"
   },
   failed: {
     bg: "bg-rose-600",

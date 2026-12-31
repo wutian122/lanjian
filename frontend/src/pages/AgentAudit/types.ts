@@ -211,6 +211,9 @@ export interface HeaderProps {
   onNewAudit: () => void;
   onDelete?: () => void;
   onOpenAiPanel?: () => void;
+  canReAudit?: boolean;
+  isReAuditing?: boolean;
+  onReAudit?: () => void;
 }
 
 export interface ActivityLogProps {
